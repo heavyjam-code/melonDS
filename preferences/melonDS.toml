@@ -1,0 +1,63 @@
+LimitFPS = true
+TargetFPS = 59.8261
+AudioSync = false
+MuteFastForward = true
+
+[Screen]
+UseGL = true
+VSync = false
+
+[3D]
+Renderer = 1
+
+[3D.GL]
+ScaleFactor = 8
+BetterPolygons = true
+
+[Instance0]
+JoystickID = 0
+
+[Instance0.Keyboard]
+HK_FastForwardToggle = 70
+
+[Instance0.Joystick]
+A = 1
+B = 0
+Select = 4
+Start = 6
+Right = 65550
+Left = 1114125
+Up = 17891339
+Down = 16842764
+R = 10
+L = 9
+X = 3
+Y = 2
+HK_Lid = -1
+HK_Mic = -1
+HK_Pause = -1
+HK_Reset = -1
+HK_FastForward = 86114303
+HK_FrameLimitToggle = -1
+HK_FullscreenToggle = -1
+HK_SwapScreens = -1
+HK_SwapScreenEmphasis = 15
+HK_SolarSensorDecrease = -1
+HK_SolarSensorIncrease = -1
+HK_FrameStep = -1
+HK_PowerButton = -1
+HK_VolumeUp = -1
+HK_VolumeDown = -1
+HK_AudioMuteToggle = -1
+HK_SlowMo = -1
+HK_FastForwardToggle = -1
+HK_SlowMoToggle = -1
+HK_GuitarGripGreen = -1
+HK_GuitarGripRed = -1
+HK_GuitarGripYellow = -1
+HK_GuitarGripBlue = -1
+
+[Instance0.Window0]
+ScreenLayout = 4
+ScreenSizing = 1
+ScreenFilter = true
