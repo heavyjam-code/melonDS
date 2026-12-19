@@ -115,7 +115,7 @@ void NetInit()
 }
 
 
-bool createEmuInstance()
+bool createEmuInstance(bool startFullscreen)
 {
     int id = -1;
     for (int i = 0; i < kMaxEmuInstances; i++)
@@ -130,7 +130,7 @@ bool createEmuInstance()
     if (id == -1)
         return false;
 
-    auto inst = new EmuInstance(id);
+    auto inst = new EmuInstance(id, startFullscreen);
     emuInstances[id] = inst;
 
     return true;
@@ -394,7 +394,7 @@ int main(int argc, char** argv)
 
     NetInit();
 
-    createEmuInstance();
+    createEmuInstance(options->fullscreen);
 
     {
         MainWindow* win = emuInstances[0]->getMainWindow();
@@ -419,9 +419,6 @@ int main(int argc, char** argv)
         if (memberSyntaxUsed) printf("Warning: use the a.zip|b.nds format at your own risk!\n");
 
         win->preloadROMs(dsfile, gbafile, options->boot);
-
-        if (options->fullscreen)
-            win->toggleFullscreen();
     }
 
     int ret = melon.exec();

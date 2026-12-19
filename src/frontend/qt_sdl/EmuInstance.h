@@ -84,7 +84,7 @@ int getEventKeyVal(QKeyEvent* event);
 class EmuInstance
 {
 public:
-    EmuInstance(int inst);
+    EmuInstance(int inst, bool startFullscreen);
     ~EmuInstance();
 
     int getInstanceID() { return instanceID; }
@@ -107,7 +107,7 @@ public:
 
     std::string instanceFileSuffix();
 
-    void createWindow(int id = -1);
+    void createWindow(int id = -1, bool startFullscreen = false);
     void deleteWindow(int id, bool close);
     void deleteAllWindows();
 

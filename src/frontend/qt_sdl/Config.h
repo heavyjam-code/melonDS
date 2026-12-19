@@ -96,6 +96,7 @@ public:
 
     Array GetArray(const std::string& path);
     Table GetTable(const std::string& path, const std::string& defpath = "");
+    Table GetWindowTable(int id);
 
     int GetInt(const std::string& path);
     int64_t GetInt64(const std::string& path);

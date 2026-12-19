@@ -66,7 +66,7 @@ const string kWifiSettingsPath = "wfcsettings.bin";
 extern Net net;
 
 
-EmuInstance::EmuInstance(int inst) : deleting(false),
+EmuInstance::EmuInstance(int inst, bool startFullscreen) : deleting(false),
     instanceID(inst),
     globalCfg(Config::GetGlobalTable()),
     localCfg(Config::GetLocalTable(inst))
@@ -139,7 +139,7 @@ EmuInstance::EmuInstance(int inst) : deleting(false),
         windowList[i] = nullptr;
 
     if (inst == 0) topWindow = nullptr;
-    createWindow();
+    createWindow(0, startFullscreen);
 
     emuThread->start();
 
@@ -185,7 +185,7 @@ std::string EmuInstance::instanceFileSuffix()
     return suffix;
 }
 
-void EmuInstance::createWindow(int id)
+void EmuInstance::createWindow(int id, bool startFullscreen)
 {
     if (numWindows >= kMaxWindows)
     {
@@ -208,7 +208,7 @@ void EmuInstance::createWindow(int id)
     if (windowList[id])
         return;
 
-    MainWindow* win = new MainWindow(id, this, mainWindow ? mainWindow : topWindow);
+    MainWindow* win = new MainWindow(id, this, startFullscreen, mainWindow ? mainWindow : topWindow);
     if (!topWindow) topWindow = win;
     if (!mainWindow) mainWindow = win;
     windowList[id] = win;

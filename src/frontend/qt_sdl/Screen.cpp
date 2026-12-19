@@ -125,7 +125,7 @@ void ScreenPanel::loadConfig()
     screenGap = cfg.GetInt("ScreenGap");
     screenLayout = cfg.GetInt("ScreenLayout");
     screenSwap = cfg.GetBool("ScreenSwap");
-    screenSizing = cfg.GetInt("ScreenSizing");
+    screenSizing = mainWindow->getScreenSizing();
     integerScaling = cfg.GetBool("IntegerScaling");
     screenAspectTop = cfg.GetInt("ScreenAspectTop");
     screenAspectBot = cfg.GetInt("ScreenAspectBot");

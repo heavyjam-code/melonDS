@@ -99,6 +99,7 @@ DefaultList<bool> DefaultBools =
     {"3D.Soft.Threaded", true},
     {"3D.GL.HiresCoordinates", true},
     {"LimitFPS", true},
+    {"Instance*.Window*.MenuBarVisible", true},
     {"Instance*.Window*.ShowOSD", true},
     {"Emu.DirectBoot", true},
     {"Instance*.DS.Battery.LevelOkay", true},
@@ -553,6 +554,25 @@ Table Table::GetTable(const std::string& path, const std::string& defpath)
     return Table(tbl, PathPrefix + path);
 }
 
+static void ClearWindowPresentationSettings(toml::value& window)
+{
+    if (!window.is_table()) return;
+    auto& settings = window.as_table();
+    settings.erase("BorderlessMaximized");
+    settings.erase("MenuBarVisible");
+}
+
+Table Table::GetWindowTable(int id)
+{
+    std::string path = "Window" + std::to_string(id);
+    if (id == 0 || ResolvePath(path).is_table())
+        return GetTable(path);
+
+    Table window = GetTable(path, "Window0");
+    ClearWindowPresentationSettings(window.Data);
+    return window;
+}
+
 int Table::GetInt(const std::string& path)
 {
     toml::value& tval = ResolvePath(path);
@@ -826,8 +846,16 @@ Table GetLocalTable(int instance)
 
     std::string key = "Instance" + std::to_string(instance);
     toml::value& tbl = RootTable[key];
-    if (tbl.is_empty())
-        RootTable[key] = RootTable["Instance0"];
+    if (instance != 0 && tbl.is_empty())
+    {
+        tbl = RootTable["Instance0"];
+        if (tbl.is_table())
+        {
+            for (auto& [name, window] : tbl.as_table())
+                if (name.rfind("Window", 0) == 0)
+                    ClearWindowPresentationSettings(window);
+        }
+    }
 
     return Table(tbl, key);
 }

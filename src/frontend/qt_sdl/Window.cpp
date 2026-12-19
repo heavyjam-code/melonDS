@@ -207,19 +207,26 @@ static bool FileIsSupportedFiletype(const QString& filename, bool insideArchive 
 
 
 
-MainWindow::MainWindow(int id, EmuInstance* inst, QWidget* parent) :
+MainWindow::MainWindow(int id, EmuInstance* inst, bool startFullscreen, QWidget* parent) :
     QMainWindow(parent),
     windowID(id),
     emuInstance(inst),
     globalCfg(inst->globalCfg),
     localCfg(inst->localCfg),
-    windowCfg(localCfg.GetTable("Window"+std::to_string(id), "Window0")),
+    windowCfg(localCfg.GetWindowTable(id)),
     emuThread(inst->getEmuThread()),
     enabledSaved(false),
     focused(true)
 {
+    // The primary window always starts top-emphasized, even with an older profile.
+    if (isPrimaryWindow())
+        windowCfg.SetInt("ScreenSizing", screenSizing_EmphTop);
+    screenSizing = windowCfg.GetInt("ScreenSizing");
 
     showOSD = windowCfg.GetBool("ShowOSD");
+    borderlessMaximized = windowCfg.GetBool("BorderlessMaximized");
+    if (borderlessMaximized)
+        setWindowFlag(Qt::FramelessWindowHint);
 
     setWindowTitle("melonDS " MELONDS_VERSION);
     setAttribute(Qt::WA_DeleteOnClose);
@@ -575,6 +582,18 @@ MainWindow::MainWindow(int id, EmuInstance* inst, QWidget* parent) :
             actShowOSD = menu->addAction("Show OSD");
             actShowOSD->setCheckable(true);
             connect(actShowOSD, &QAction::triggered, this, &MainWindow::onChangeShowOSD);
+
+            actShowMenuBar = menu->addAction("Show menu bar");
+            actShowMenuBar->setCheckable(true);
+            actShowMenuBar->setShortcut(QKeySequence(Qt::Key_F10));
+            actShowMenuBar->setAutoRepeat(false);
+            addAction(actShowMenuBar);
+            connect(actShowMenuBar, &QAction::triggered, this, [this](bool visible)
+            {
+                setMenuBarVisible(visible);
+                windowCfg.SetBool("MenuBarVisible", visible);
+                Config::Save();
+            });
         }
         {
             QMenu * menu = menubar->addMenu("Config");
@@ -636,6 +655,8 @@ MainWindow::MainWindow(int id, EmuInstance* inst, QWidget* parent) :
         }
 
         setMenuBar(menubar);
+        nativeMenuBar = menubar->isNativeMenuBar();
+        setMenuBarVisible(!startFullscreen && windowCfg.GetBool("MenuBarVisible"));
 
         if (localCfg.GetString("Firmware.Username") == "Arisotura")
             actMPNewInstance->setText("Fart");
@@ -658,7 +679,12 @@ MainWindow::MainWindow(int id, EmuInstance* inst, QWidget* parent) :
         // if the window was closed in fullscreen do not restore this
         setWindowState(windowState() & ~Qt::WindowFullScreen);
     }
-    show();
+    if (startFullscreen)
+        showFullScreen();
+    else if (borderlessMaximized)
+        showMaximized();
+    else
+        show();
 
     panel = nullptr;
     createScreenPanel();
@@ -713,7 +739,7 @@ MainWindow::MainWindow(int id, EmuInstance* inst, QWidget* parent) :
         }
 
         actScreenLayout[windowCfg.GetInt("ScreenLayout")]->setChecked(true);
-        actScreenSizing[windowCfg.GetInt("ScreenSizing")]->setChecked(true);
+        actScreenSizing[screenSizing]->setChecked(true);
         actIntegerScaling->setChecked(windowCfg.GetBool("IntegerScaling"));
 
         actScreenSwap->setChecked(windowCfg.GetBool("ScreenSwap"));
@@ -796,9 +822,13 @@ void MainWindow::closeEvent(QCloseEvent* event)
 
     if (!emuInstance) return;
 
-    QByteArray geom = saveGeometry();
-    QByteArray enc = geom.toBase64(QByteArray::Base64Encoding);
-    windowCfg.SetString("Geometry", enc.toStdString());
+    // Keep the last regular geometry for when borderless maximization is disabled.
+    if (!borderlessMaximized)
+    {
+        QByteArray geom = saveGeometry();
+        QByteArray enc = geom.toBase64(QByteArray::Base64Encoding);
+        windowCfg.SetString("Geometry", enc.toStdString());
+    }
     Config::Save();
 
     emuInstance->deleteWindow(windowID, false);
@@ -2041,32 +2071,32 @@ void MainWindow::onChangeScreenSwap(bool checked)
     windowCfg.SetBool("ScreenSwap", checked);
 
     // Swap between top and bottom screen when displaying one screen.
-    int sizing = windowCfg.GetInt("ScreenSizing");
-    if (sizing == screenSizing_TopOnly)
-    {
-        // Bottom Screen.
-        sizing = screenSizing_BotOnly;
-        actScreenSizing[screenSizing_TopOnly]->setChecked(false);
-        actScreenSizing[sizing]->setChecked(true);
-    }
-    else if (sizing == screenSizing_BotOnly)
-    {
-        // Top Screen.
-        sizing = screenSizing_TopOnly;
-        actScreenSizing[screenSizing_BotOnly]->setChecked(false);
-        actScreenSizing[sizing]->setChecked(true);
-    }
-    windowCfg.SetInt("ScreenSizing", sizing);
+    if (screenSizing == screenSizing_TopOnly)
+        setScreenSizing(screenSizing_BotOnly);
+    else if (screenSizing == screenSizing_BotOnly)
+        setScreenSizing(screenSizing_TopOnly);
+    else
+        emit screenLayoutChange();
+}
 
+bool MainWindow::isPrimaryWindow() const
+{
+    return windowID == 0 && emuInstance->instanceID == 0;
+}
+
+void MainWindow::setScreenSizing(int sizing)
+{
+    // Keep temporary emphasis changes out of the primary window's saved defaults.
+    screenSizing = sizing;
+    if (!isPrimaryWindow())
+        windowCfg.SetInt("ScreenSizing", sizing);
+    actScreenSizing[sizing]->setChecked(true);
     emit screenLayoutChange();
 }
 
 void MainWindow::onChangeScreenSizing(QAction* act)
 {
-    int sizing = act->data().toInt();
-    windowCfg.SetInt("ScreenSizing", sizing);
-
-    emit screenLayoutChange();
+    setScreenSizing(act->data().toInt());
 }
 
 void MainWindow::onChangeScreenAspect(QAction* act)
@@ -2154,22 +2184,32 @@ void MainWindow::onTitleUpdate(QString title)
     setWindowTitle(title);
 }
 
+void MainWindow::setMenuBarVisible(bool visible)
+{
+    if (!hasMenu) return;
+
+    auto* menubar = menuBar();
+    if (nativeMenuBar)
+        menubar->setNativeMenuBar(visible);
+    // Keep the menu bar in the window so its action shortcuts still work.
+    menubar->setMaximumHeight(visible ? QWIDGETSIZE_MAX : 0);
+    actShowMenuBar->setChecked(visible);
+}
+
 void MainWindow::toggleFullscreen()
 {
     if (!isFullScreen())
     {
+        setMenuBarVisible(false);
         showFullScreen();
-        if (hasMenu)
-            menuBar()->setFixedHeight(0); // Don't use hide() as menubar actions stop working
     }
     else
     {
-        showNormal();
-        if (hasMenu)
-        {
-            int menuBarHeight = menuBar()->sizeHint().height();
-            menuBar()->setFixedHeight(menuBarHeight);
-        }
+        if (borderlessMaximized)
+            showMaximized();
+        else
+            showNormal();
+        setMenuBarVisible(windowCfg.GetBool("MenuBarVisible"));
     }
 }
 
@@ -2180,24 +2220,8 @@ void MainWindow::onFullscreenToggled()
 
 void MainWindow::onScreenEmphasisToggled()
 {
-    int currentSizing = windowCfg.GetInt("ScreenSizing");
-    if (currentSizing == screenSizing_EmphTop)
-    {
-        currentSizing = screenSizing_EmphBot;
-    }
-    else if (currentSizing == screenSizing_EmphBot)
-    {
-        currentSizing = screenSizing_EmphTop;
-    }
-    else
-    {
-        // For any other sizing mode, switch to EmphTop as a sensible default
-        currentSizing = screenSizing_EmphTop;
-    }
-    windowCfg.SetInt("ScreenSizing", currentSizing);
-    actScreenSizing[currentSizing]->setChecked(true);
-
-    emit screenLayoutChange();
+    setScreenSizing(screenSizing == screenSizing_EmphTop
+                        ? screenSizing_EmphBot : screenSizing_EmphTop);
 }
 
 void MainWindow::onEmuStart()

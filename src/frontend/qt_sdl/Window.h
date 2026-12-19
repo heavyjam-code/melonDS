@@ -48,12 +48,13 @@ class MainWindow : public QMainWindow
     Q_OBJECT
 
 public:
-    explicit MainWindow(int id, EmuInstance* inst, QWidget* parent = nullptr);
+    explicit MainWindow(int id, EmuInstance* inst, bool startFullscreen, QWidget* parent = nullptr);
     ~MainWindow();
 
     EmuInstance* getEmuInstance() { return emuInstance; }
     Config::Table& getWindowConfig() { return windowCfg; }
     int getWindowID() { return windowID; }
+    int getScreenSizing() const { return screenSizing; }
 
     bool winHasMenu() { return hasMenu; }
 
@@ -187,6 +188,9 @@ private slots:
 
 private:
     virtual void closeEvent(QCloseEvent* event) override;
+    void setMenuBarVisible(bool visible);
+    bool isPrimaryWindow() const;
+    void setScreenSizing(int sizing);
 
     QStringList currentROM;
     QStringList currentGBAROM;
@@ -221,6 +225,11 @@ private:
     Config::Table& globalCfg;
     Config::Table& localCfg;
     Config::Table windowCfg;
+
+    int screenSizing;
+    bool borderlessMaximized;
+    bool nativeMenuBar = false;
+    QAction* actShowMenuBar = nullptr;
 
 public:
     ScreenPanel* panel;

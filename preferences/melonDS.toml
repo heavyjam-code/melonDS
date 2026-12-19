@@ -58,6 +58,8 @@ HK_GuitarGripYellow = -1
 HK_GuitarGripBlue = -1
 
 [Instance0.Window0]
+BorderlessMaximized = true
+MenuBarVisible = false
 ScreenLayout = 4
 ScreenSizing = 1
 ScreenFilter = true
