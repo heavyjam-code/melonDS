@@ -5,6 +5,7 @@
 using melonDS::SoftwareFrame;
 using melonDS::detail::SoftwareFrameProgress;
 using melonDS::u32;
+using melonDS::u64;
 
 static void DrawLines(SoftwareFrameProgress& progress, u32 count = SoftwareFrame::Height)
 {
@@ -12,7 +13,7 @@ static void DrawLines(SoftwareFrameProgress& progress, u32 count = SoftwareFrame
         progress.DrawnScanline(line, line);
 }
 
-int main()
+static void TestFrameProgress()
 {
     constexpr u32 vblank = SoftwareFrame::Height;
     SoftwareFrameProgress progress;
@@ -73,4 +74,56 @@ int main()
     progress.Begin(true);
     DrawLines(progress);
     assert(progress.Seal(vblank, true));
+}
+
+static void TestFrameVersions()
+{
+    SoftwareFrameProgress progress;
+    assert(!progress.IsPublishing());
+    assert(progress.PresentationId() == 0);
+    assert(progress.GetCompletedId() == 0);
+
+    progress.Begin(false);
+    progress.Finish();
+    const u64 previous = progress.GetCompletedId();
+    assert(previous != 0);
+    assert(progress.PresentationId() == previous);
+
+    progress.Begin(true);
+    DrawLines(progress);
+    assert(progress.Seal(SoftwareFrame::Height, true));
+    const u64 early = progress.BeginPublication();
+    assert(early > previous);
+    assert(progress.IsPublishing());
+    assert(progress.PresentationId() == early);
+    assert(progress.GetCompletedId() == previous);
+
+    progress.EndPublication();
+    // A RunFrame that returns asleep before the swap still has the prior front.
+    progress.Cancel();
+    assert(!progress.IsPublishing());
+    assert(progress.PresentationId() == previous);
+    progress.Finish();
+    assert(progress.GetCompletedId() == early);
+    assert(progress.PresentationId() == early);
+
+    progress.Begin(true);
+    DrawLines(progress);
+    assert(progress.Seal(SoftwareFrame::Height, true));
+    const u64 abandoned = progress.BeginPublication();
+    progress.EndPublication();
+    progress.Invalidate();
+    assert(!progress.IsPublishing());
+    assert(progress.PresentationId() == 0);
+    assert(progress.GetCompletedId() == 0);
+
+    progress.Begin(false);
+    progress.Finish();
+    assert(progress.GetCompletedId() > abandoned);
+}
+
+int main()
+{
+    TestFrameProgress();
+    TestFrameVersions();
 }

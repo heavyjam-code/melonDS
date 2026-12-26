@@ -5,6 +5,8 @@
 #include "GPU.h"
 
 #include <assert.h>
+#include <cstddef>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -166,7 +168,12 @@ public:
         return false;
     }
 
-    void GetTexture(u32 texParam, u32 palBase, TexHandleT& textureHandle, u32& layer, u32*& helper)
+    // A renderer may already have a direct-colour display capture on the
+    // device. Offer it the destination layer only on a bitmap cache miss.
+    // The normal VRAM hashes and invalidation still cover this entry.
+    template<typename BitmapUpload = std::nullptr_t>
+    void GetTexture(u32 texParam, u32 palBase, TexHandleT& textureHandle, u32& layer, u32*& helper,
+                    BitmapUpload uploadBitmap = nullptr)
     {
         // remove sampling and texcoord gen params
         texParam &= ~0xC00F0000;
@@ -210,8 +217,6 @@ public:
         if (fmt == 7)
         {
             entry.TextureRAMSize[0] = width*height*2;
-
-            ConvertBitmapTexture<outputFmt_RGB6A5>(width, height, DecodingBuffer, addr, GPU);
         }
         else if (fmt == 5)
         {
@@ -297,7 +302,16 @@ public:
 
         entry.Texture = storagePlace;
 
-        TexLoader.UploadTexture(storagePlace.TextureID, width, height, storagePlace.Layer, DecodingBuffer);
+        bool uploaded = false;
+        if (fmt == 7)
+        {
+            if constexpr (!std::is_same_v<BitmapUpload, std::nullptr_t>)
+                uploaded = uploadBitmap(storagePlace.TextureID, storagePlace.Layer, texParam);
+            if (!uploaded)
+                ConvertBitmapTexture<outputFmt_RGB6A5>(width, height, DecodingBuffer, addr, GPU);
+        }
+        if (!uploaded)
+            TexLoader.UploadTexture(storagePlace.TextureID, width, height, storagePlace.Layer, DecodingBuffer);
         //printf("using storage place %d %d | %d %d (%d)\n", width, height, storagePlace.TexArrayIdx, storagePlace.LayerIdx, array.ImageDescriptor);
 
         textureHandle = storagePlace.TextureID;

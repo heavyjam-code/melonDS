@@ -63,6 +63,37 @@ struct VulkanDeviceView
     VkPipelineCache pipelineCache;
 };
 
+// Both DS screens as an image on the presenter's device, which VulkanPresenter::Layer can use
+// instead of CPU-side pixels. The presenter copies from it on the queue and never writes to it.
+//
+// Format: VK_FORMAT_R32_UINT with one packed 0xAARRGGBB value per pixel, using mip level 0. The
+// size is given below. It needs VK_IMAGE_USAGE_TRANSFER_SRC_BIT and VK_SHARING_MODE_EXCLUSIVE.
+//
+// Synchronization: whatever writes the image has to be submitted to the queue before the frame
+// is presented, but doesn't have to be finished. It has to end with a barrier which makes the
+// contents available to VK_ACCESS_TRANSFER_READ_BIT in VK_PIPELINE_STAGE_TRANSFER_BIT, and
+// leaves the image in VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL. The presenter doesn't change the
+// layout. Before writing to the image again, a barrier with VK_PIPELINE_STAGE_TRANSFER_BIT in
+// its source stages is needed, so that this happens after all copies which are still queued.
+//
+// Lifetime: this struct only has to exist until presenting returns. For each window where the
+// frame was submitted, the presenter keeps a reference to owner until the GPU is done with it.
+// The last reference can go away on any thread which is allowed to call the presenter, but
+// always before the device is destroyed. Owner itself must not hold a reference to the device
+// (neither VulkanPresenter::Device nor VulkanDeviceView), or it might never be destroyed.
+struct VulkanFrameSource
+{
+    static constexpr uint32_t Width = 256;
+    static constexpr uint32_t Height = 192;
+    static constexpr uint32_t Layers = 2;
+
+    VkDevice device = VK_NULL_HANDLE;
+    VkImage image = VK_NULL_HANDLE;
+
+    // Destroys the image and its memory along with the last reference.
+    std::shared_ptr<const void> owner;
+};
+
 // Returns false and leaves view as it is if there is no device, it was lost, or it doesn't
 // support compute or maintenance4. Presenting still works without those two.
 bool GetVulkanDeviceView(const std::shared_ptr<VulkanPresenter::Device>& device, VulkanDeviceView& view);

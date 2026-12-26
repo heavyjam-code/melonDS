@@ -23,7 +23,10 @@
 #include <cstdint>
 #include <memory>
 
-// Draws CPU-side images into one native window using Vulkan.
+// See VulkanDeviceView.h
+struct VulkanFrameSource;
+
+// Draws images into one native window using Vulkan.
 //
 // This header deliberately exposes no Vulkan or Win32 types.
 //
@@ -58,6 +61,15 @@ public:
 
         // Ignore the alpha channel. Set this for the DS screens.
         bool opaque;
+
+        // If set, the contents are copied from this array layer of an image on the GPU, and
+        // pixels can be null. The layer has to be opaque and have the size of the image. If
+        // any of that is wrong, or the image belongs to another device, pixels is used instead.
+        //
+        // An opaque layer which has neither makes presenting return Failed, since the window
+        // would be missing a screen otherwise. Other layers without pixels are ignored.
+        const VulkanFrameSource* source = nullptr;
+        uint32_t sourceLayer = 0;
     };
 
     enum class Result
@@ -71,8 +83,9 @@ public:
         // to be rebuilt. Try again with the next frame.
         Skipped,
 
-        // The device was lost or can't present to this window. valid() returns
-        // false from now on. See valid() for how to recover.
+        // The device was lost or can't present to this window, or an opaque layer had
+        // no contents. Nothing was shown, and valid() returns false from now on. See
+        // valid() for how to recover.
         Failed,
     };
 
@@ -129,6 +142,10 @@ public:
     // vk_acquire, vk_submit and vk_present events, and part of the name of its vk_gpu_ns event.
     // Presents of several windows are recorded once as vk_present_batch instead, with the
     // number of windows as the value.
+    //
+    // It's also the value of vk_gpu_source, for frames which were submitted with a copy from
+    // Layer::source, and vk_gpu_source_done, once the GPU has finished such a frame. The latter
+    // is recorded for the original frame, but only when the next one is prepared or presented.
     void setTraceWindow(int window);
 
 private:

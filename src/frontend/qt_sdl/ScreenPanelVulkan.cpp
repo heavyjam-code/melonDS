@@ -25,6 +25,7 @@
 #include "EmuInstance.h"
 #include "LatencyTrace.h"
 #include "SoftwareFrame.h"
+#include "Vulkan2D.h"
 
 using namespace melonDS;
 
@@ -48,6 +49,9 @@ bool ScreenPanelVulkan::initialize(std::shared_ptr<VulkanPresenter::Device>& dev
     presenter = std::make_unique<VulkanPresenter>(device, reinterpret_cast<void*>(winId()));
     presenter->setTraceWindow(mainWindow->getWindowID());
     deviceId = device.get();
+    VulkanDeviceView view {};
+    if (GetVulkanDeviceView(device, view))
+        renderDevice = view.device;
     return presenter->valid();
 }
 
@@ -139,7 +143,7 @@ bool ScreenPanelVulkan::prepareFrame()
     return result == VulkanPresenter::Result::Presented;
 }
 
-bool ScreenPanelVulkan::buildLayers(VulkanPresenter::BatchItem& item, const SoftwareFrame* early)
+bool ScreenPanelVulkan::buildLayers(VulkanPresenter::BatchItem& item)
 {
     if (failed) return false;
 
@@ -165,19 +169,40 @@ bool ScreenPanelVulkan::buildLayers(VulkanPresenter::BatchItem& item, const Soft
 
     if (emuInstance->emuIsActive())
     {
-        // The completed pair stays pinned by the core while paused. During
-        // gameplay the presenter copies it before the next guest frame runs.
-        SoftwareFrame completed;
-        if (early || emuInstance->getNDS()->GPU.GetSoftwareFrame(completed))
+        // Resolving CPU planes can wait for the producer. Use the image on
+        // the shared queue directly whenever this presenter can consume it.
+        auto& gpu = emuInstance->getNDS()->GPU;
+        const auto frameID = gpu.GetPresentationFrameId();
+        const bool early = gpu.IsPublishingDrawingFrame();
+        SoftwareFrame frame;
+        const bool direct = frameID && renderDevice &&
+            GetVulkanFrameSource(gpu.GetRenderer(), submittedSource) &&
+            submittedSource.device == renderDevice && submittedSource.image && submittedSource.owner;
+        if (!direct)
+            submittedSource = {};
+        if (direct || (early ? gpu.GetDrawingSoftwareFrame(frame) : gpu.GetSoftwareFrame(frame)))
         {
-            const auto& frame = early ? *early : completed;
-            LatencyTrace::Mark("vk.frame", frame.id);
+            LatencyTrace::Mark("vk.frame", frameID);
             for (const auto& screen : current->screens)
             {
                 auto layer = screen.layer;
-                layer.pixels = frame.planes[screen.plane];
+                if (direct)
+                {
+                    layer.source = &submittedSource;
+                    layer.sourceLayer = screen.plane;
+                }
+                else
+                    layer.pixels = frame.planes[screen.plane];
                 layers.push_back(layer);
             }
+        }
+        else if (frameID || early)
+        {
+            // A published pair that cannot be resolved must not replace the
+            // last image with a blank presentation. Before the first pair,
+            // clearing the new swapchain and showing the OSD is intentional.
+            submittedScene.reset();
+            return false;
         }
     }
     else
@@ -193,10 +218,10 @@ bool ScreenPanelVulkan::buildLayers(VulkanPresenter::BatchItem& item, const Soft
     return true;
 }
 
-VulkanPresenter::Result ScreenPanelVulkan::presentFrame(const SoftwareFrame* early)
+VulkanPresenter::Result ScreenPanelVulkan::presentFrame()
 {
     VulkanPresenter::BatchItem item;
-    if (!buildLayers(item, early)) return VulkanPresenter::Result::Skipped;
+    if (!buildLayers(item)) return VulkanPresenter::Result::Skipped;
     const auto result = presenter->present(item.width, item.height, item.layers, item.count);
     finishPresent(result);
     return result;
@@ -219,7 +244,7 @@ void ScreenPanelVulkan::presentWindows(ScreenPanelVulkan** panels, size_t count)
     size_t ready = 0;
     for (size_t i = 0; i < count; i++)
     {
-        if (panels[i]->buildLayers(items[ready], nullptr))
+        if (panels[i]->buildLayers(items[ready]))
             panels[ready++] = panels[i];
     }
     if (!ready) return;
@@ -242,6 +267,7 @@ void ScreenPanelVulkan::presentWindows(ScreenPanelVulkan** panels, size_t count)
 void ScreenPanelVulkan::finishPresent(VulkanPresenter::Result result)
 {
     layers.clear();
+    submittedSource = {};
     submittedScene.reset();
     if (LatencyTrace::Enabled())
     {

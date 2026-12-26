@@ -48,7 +48,13 @@ namespace detail
 class SoftwareFrameProgress
 {
 public:
-    void Begin(bool eligible) noexcept { NextLine = eligible ? 0 : Inactive; }
+    void Begin(bool eligible) noexcept
+    {
+        Publishing = false;
+        DrawingId = 0;
+        NextLine = eligible ? 0 : Inactive;
+    }
+
     void Cancel() noexcept { NextLine = Inactive; }
 
     void DrawnScanline(u32 line, u32 vcount) noexcept
@@ -66,9 +72,41 @@ public:
         return ready;
     }
 
+    u64 BeginPublication() noexcept
+    {
+        DrawingId = ++LastId;
+        Publishing = true;
+        return DrawingId;
+    }
+
+    void EndPublication() noexcept { Publishing = false; }
+    bool IsPublishing() const noexcept { return Publishing; }
+    u64 PresentationId() const noexcept { return Publishing ? DrawingId : CompletedId; }
+    u64 GetCompletedId() const noexcept { return CompletedId; }
+
+    void Finish() noexcept
+    {
+        CompletedId = DrawingId ? DrawingId : ++LastId;
+        Publishing = false;
+        DrawingId = 0;
+        Cancel();
+    }
+
+    void Invalidate() noexcept
+    {
+        Publishing = false;
+        DrawingId = 0;
+        CompletedId = 0;
+        Cancel();
+    }
+
 private:
     static constexpr u32 Inactive = SoftwareFrame::Height + 1;
+    u64 LastId = 0;
+    u64 DrawingId = 0;
+    u64 CompletedId = 0;
     u32 NextLine = Inactive;
+    bool Publishing = false;
 };
 
 }

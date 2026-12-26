@@ -20,3 +20,18 @@ add_custom_command(
     VERBATIM)
 set_source_files_properties("${VULKAN_2D_HEADER}" PROPERTIES SKIP_AUTOGEN ON)
 target_sources(melonDS PRIVATE Vulkan2D.cpp Vulkan2D.h Vulkan2DState.h "${VULKAN_2D_HEADER}")
+
+# The offscreen regression executable creates its own device. Only this
+# opt-in target needs the Vulkan import library or the dummy platform.
+option(ENABLE_VULKAN_2D_TESTS "Build the offscreen native Vulkan renderer checks" OFF)
+if (ENABLE_VULKAN_2D_TESTS)
+    find_package(Vulkan REQUIRED)
+    set(_VK_TEST_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../tools/vulkan-2d-test")
+    add_executable(vulkan-2d-test EXCLUDE_FROM_ALL
+        "${_VK_TEST_DIR}/Test.cpp" "${_VK_TEST_DIR}/Scene3D.cpp" "${_VK_TEST_DIR}/Platform.cpp"
+        Vulkan2D.cpp Vulkan3D.cpp "${VULKAN_2D_HEADER}")
+    set_target_properties(vulkan-2d-test PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+    target_include_directories(vulkan-2d-test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${VULKAN_SHADER_DIR}")
+    target_link_libraries(vulkan-2d-test PRIVATE core Vulkan::Vulkan)
+    add_dependencies(vulkan-2d-test melonDS_vulkan_3d_shaders)
+endif()

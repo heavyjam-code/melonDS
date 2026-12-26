@@ -495,11 +495,11 @@ bool EmuInstance::prepareVideoFrame()
     return ready && numWindows == 1;
 }
 
-bool EmuInstance::presentEarly(const SoftwareFrame& frame)
+bool EmuInstance::presentEarly()
 {
     DrawGuard guard(*this);
     if (!guard || numWindows != 1 || !mainWindow || !mainWindow->vulkanPanel) return false;
-    return mainWindow->vulkanPanel->presentFrame(&frame) == VulkanPresenter::Result::Presented;
+    return mainWindow->vulkanPanel->presentFrame() == VulkanPresenter::Result::Presented;
 }
 #endif
 

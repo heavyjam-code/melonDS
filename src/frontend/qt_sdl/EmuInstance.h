@@ -145,7 +145,7 @@ public:
     };
 
     bool prepareVideoFrame();
-    bool presentEarly(const melonDS::SoftwareFrame& frame);
+    bool presentEarly();
 
     // A GUI change can affect multiple instances, including child windows.
     // Hold off further draws until the change (or its deferred retry) finishes.

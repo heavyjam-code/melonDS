@@ -24,9 +24,12 @@ layout(local_size_x = 64) in;
 layout(std430, set = 0, binding = 0) readonly buffer LineData
 {
     Scanline2D lines[VK2D_LINES];
+    uint originalBank[VK2D_BANK_WORDS];
     uint vram[];
 };
 layout(set = 0, binding = 1, r32ui) writeonly uniform uimage2DArray screens;
+layout(std430, set = 0, binding = 2) readonly buffer Scene { uint scenePixels[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer Capture { uint capturePixels[]; };
 
 #define L lines[gl_GlobalInvocationID.y]
 #define ENGINE (gl_GlobalInvocationID.y & 1u)
@@ -34,6 +37,16 @@ layout(set = 0, binding = 1, r32ui) writeonly uniform uimage2DArray screens;
 uint halfword(uint data, uint index)
 {
     return (data >> ((index & 1u) * 16u)) & 65535u;
+}
+
+uint sceneColor(uint x)
+{
+    if ((L.scene & VK2D_SCENE_DIRECT) == 0u)
+        return L.source[x];
+    uint sx = (x + L.scene) & 511u;
+    if (sx >= 256u || (L.scene & VK2D_SCENE_ABORT) != 0u)
+        return 0u;
+    return scenePixels[L.vcount * 256u + sx];
 }
 
 // The A/B flattened BG address spaces wrap at different boundaries. Extended
@@ -279,7 +292,7 @@ uvec3 compose(uint x)
         uint color;
         if (bg == 0u && use3D)
         {
-            color = L.source[x];
+            color = sceneColor(x);
             if ((color >> 24) == 0u)
                 continue;
             color |= 0x40000000u;
@@ -307,19 +320,53 @@ uvec3 compose(uint x)
     return effect(top, lower, mask);
 }
 
+// A direct-color texture applies 6 -> 5 -> 6 bit quantization to the
+// captured channels. Its low bit is 1 for every nonzero 5-bit channel.
+uint texturePixel(uvec3 color, bool opaque)
+{
+    color &= 62u;
+    color |= min(color, uvec3(1u));
+    return (opaque ? 0x1f000000u : 0u) | (color.b << 16) | (color.g << 8) | color.r;
+}
+
+void mirrorCapture(uint x, uvec3 composite)
+{
+    uint size = (L.capture >> 20) & 3u;
+    uint width = size == 0u ? 128u : 256u;
+    if (x >= width)
+        return;
+    uint count = max(size, 1u) * 16384u;
+    uint offset = ((L.capture >> 18) & 3u) * 16384u;
+    uint index = L.vcount * width + x;
+    bool use3D = (L.capture & (1u << 24)) != 0u;
+    uint pixel = use3D ? sceneColor(x) : 0u;
+    capturePixels[(offset + index) & 65535u] =
+        texturePixel(use3D ? rgb(pixel) : composite, !use3D || (pixel >> 24) != 0u);
+
+    // DS textures use power-of-two sizes. Preserve the untouched physical
+    // tail too, so e.g. a 256x192 capture can supply a 256x256 texture.
+    for (uint i = index + count; i < 65536u; i += count)
+    {
+        uint physical = (offset + i) & 65535u;
+        uint value = halfword(originalBank[physical >> 1], physical);
+        capturePixels[physical] = texturePixel(rgb(expand555(value & 0x7fffu)), (value & 0x8000u) != 0u);
+    }
+}
+
 void main()
 {
     uint x = gl_GlobalInvocationID.x;
     uint displayMode = (L.display >> 16) & (ENGINE == 0u ? 3u : 1u);
     uvec3 color = uvec3(63u);
-    if ((L.enabled & 2u) == 0u)
-        color = uvec3(0u);
-    else if (displayMode != 0u)
+    if (displayMode != 0u)
     {
         if (displayMode == 1u)
             color = compose(x);
         else
             color = rgb(expand555(halfword(L.source[x >> 1], x) & 0x7fffu));
+
+        if (L.capture != 0u)
+            mirrorCapture(x, color);
 
         uint factor = min(L.brightness & 31u, 16u);
         if ((L.brightness >> 14) == 1u)
@@ -327,6 +374,8 @@ void main()
         if ((L.brightness >> 14) == 2u)
             color -= (color * factor + 15u) >> 4;
     }
+    if ((L.enabled & 2u) == 0u)
+        color = uvec3(0u);
     color = (color << 2) | (color >> 4);
     uint bgra = 0xff000000u | (color.r << 16) | (color.g << 8) | color.b;
     imageStore(screens, ivec3(x, L.row, L.screen), uvec4(bgra));

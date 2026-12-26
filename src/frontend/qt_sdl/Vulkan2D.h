@@ -22,10 +22,13 @@
 #include <memory>
 #include "VulkanPresenter.h"
 
+struct VulkanFrameSource;
+
 namespace melonDS
 {
 class Renderer;
 class NDS;
+struct Vulkan3DStats;
 
 // Submission, presentation and destruction on this device must be serialized.
 // A missing compute-3D pipeline can fall back independently of the 2D pipeline.
@@ -34,4 +37,9 @@ std::unique_ptr<Renderer> CreateVulkanRenderer(
 
 /// 0 for software, 1 for Vulkan 2D, 2 for Vulkan 2D and 3D.
 int VulkanRendererLevel(const Renderer& renderer) noexcept;
+bool GetVulkan3DStats(const Renderer& renderer, Vulkan3DStats& stats) noexcept;
+
+// A sealed pair on the presenter's queue. Fall back to the CPU view if the
+// current frame is incomplete, belongs to another backend or cannot be shared.
+bool GetVulkanFrameSource(const Renderer& renderer, VulkanFrameSource& frame) noexcept;
 }

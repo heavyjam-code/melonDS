@@ -22,10 +22,12 @@
 #include <memory>
 
 struct VulkanDeviceView;
+struct VkDescriptorBufferInfo;
 
 namespace melonDS
 {
 class GPU3D;
+class Renderer;
 class Renderer3D;
 
 // Returns a fully initialized compute renderer with native output, or nullptr.
@@ -39,11 +41,23 @@ std::unique_ptr<Renderer3D> CreateVulkan3D(GPU3D& gpu, const VulkanDeviceView& v
 // be replaced before its output is used, even if the next scene is identical.
 bool Vulkan3DHasFailed(const Renderer3D& renderer) noexcept;
 
+// Read-only native output, stable until the renderer is destroyed. The
+// consumer must finish the scene, synchronize compute writes before reads
+// and retire all reads before destroying or resetting the renderer.
+bool Vulkan3DOutput(const Renderer3D& renderer, VkDescriptorBufferInfo& output) noexcept;
+
 // Lifetime counters for checking dispatch and cache behavior on the emulation thread.
 struct Vulkan3DStats
 {
     std::uint64_t submitted {}, reused {}, textureHits {}, textureUploads {};
+    std::uint64_t captureCopies {}, captureMisses {};
     std::uint32_t scale = 1;
 };
 bool GetVulkan3DStats(const Renderer3D& renderer, Vulkan3DStats& stats) noexcept;
+
+// Optional source for direct-colour cache misses. The provider guarantees
+// that the entire requested texture matches the coherent VRAM snapshot and
+// remains valid through the next 3D fence, in packed R6 G6 B6 A5 bytes.
+using VulkanCaptureSource = bool (*)(const Renderer&, std::uint32_t, VkDescriptorBufferInfo&) noexcept;
+void Vulkan3DSetCaptureSource(Renderer3D& renderer, const Renderer& source, VulkanCaptureSource lookup) noexcept;
 }

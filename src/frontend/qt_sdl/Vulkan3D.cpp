@@ -191,6 +191,7 @@ struct Variant
 struct Copy
 {
     Image* Texture;
+    VkBuffer Source; // null for CPU uploads from the staging buffer
     VkBufferImageCopy Region;
 };
 
@@ -211,6 +212,16 @@ public:
     bool Failed = false;
     bool DeviceLost = false;
     Vulkan3DStats Stats {};
+    const Renderer* CaptureOwner = nullptr;
+    VulkanCaptureSource CaptureLookup = nullptr;
+
+    bool GetOutput(VkDescriptorBufferInfo& output) const noexcept
+    {
+        if (Failed || Pending || !HasScene)
+            return false;
+        output = {Buffers[Output].Handle, 0, FrameBytes};
+        return true;
+    }
 
 private:
     struct Loader
@@ -253,6 +264,7 @@ private:
     VkDeviceSize CachedBytes = 0;
     u32 UploadCount = 0;
     u32 LookupCount = 0;
+    u32 CaptureCount = 0;
     Buffer Staging;
     std::vector<u32> UploadData;
     std::vector<Copy> Copies;
@@ -271,7 +283,9 @@ private:
     void Destroy(Buffer& buffer);
     void MakeImage(Image& image, VkFormat format, u32 width, u32 height, u32 layers, bool array);
     void Destroy(Image& image);
+    void QueueCopy(Image& image, u32 layer, VkBuffer source, VkDeviceSize offset);
     u32* QueueUpload(Image& image, u32 layer);
+    bool QueueCapture(Image* image, u32 layer, u32 texParam);
     void RecordUploads();
     void PrepareClearBitmap();
     void PrepareUniforms(MetaUniform& meta);
@@ -682,7 +696,7 @@ void Vulkan3D::Loader::UploadTexture(Image* image, u32 width, u32 height, u32 la
     ++Renderer.UploadCount;
 }
 
-u32* Vulkan3D::QueueUpload(Image& image, u32 layer)
+void Vulkan3D::QueueCopy(Image& image, u32 layer, VkBuffer source, VkDeviceSize offset)
 {
     if (!image.Queued)
     {
@@ -703,14 +717,36 @@ u32* Vulkan3D::QueueUpload(Image& image, u32 layer)
         image.Queued = true;
     }
 
-    const size_t offset = UploadData.size();
-    UploadData.resize(offset + image.Width * image.Height);
     VkBufferImageCopy copy {};
-    copy.bufferOffset = offset * sizeof(u32);
+    copy.bufferOffset = offset;
     copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, layer, 1};
     copy.imageExtent = {image.Width, image.Height, 1};
-    Copies.push_back({&image, copy});
+    Copies.push_back({&image, source, copy});
+}
+
+u32* Vulkan3D::QueueUpload(Image& image, u32 layer)
+{
+    const size_t offset = UploadData.size();
+    UploadData.resize(offset + image.Width * image.Height);
+    QueueCopy(image, layer, VK_NULL_HANDLE, offset * sizeof(u32));
     return UploadData.data() + offset;
+}
+
+bool Vulkan3D::QueueCapture(Image* image, u32 layer, u32 texParam)
+{
+    if (!CaptureLookup)
+        return false;
+    VkDescriptorBufferInfo source {};
+    const VkDeviceSize bytes = VkDeviceSize(image->Width) * image->Height * sizeof(u32);
+    if (!CaptureLookup(*CaptureOwner, texParam, source) ||
+        !source.buffer || (source.offset & 3) || source.range < bytes)
+    {
+        ++Stats.captureMisses;
+        return false;
+    }
+    QueueCopy(*image, layer, source.buffer, source.offset);
+    ++CaptureCount;
+    return true;
 }
 
 void Vulkan3D::RecordUploads()
@@ -729,10 +765,22 @@ void Vulkan3D::RecordUploads()
     VkDependencyInfo dep {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
     dep.imageMemoryBarrierCount = static_cast<u32>(UploadBarriers.size());
     dep.pImageMemoryBarriers = UploadBarriers.data();
+    VkMemoryBarrier2 capture {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+    if (CaptureCount)
+    {
+        // The 2D compositor wrote the capture on this queue. Copy its
+        // quantized pixels directly, preserving the cache's normal layering.
+        capture.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        capture.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+        capture.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+        capture.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+        dep.memoryBarrierCount = 1;
+        dep.pMemoryBarriers = &capture;
+    }
     vkCmdPipelineBarrier2(Cmd, &dep);
     for (const auto& copy : Copies)
     {
-        vkCmdCopyBufferToImage(Cmd, Staging.Handle, copy.Texture->Handle,
+        vkCmdCopyBufferToImage(Cmd, copy.Source ? copy.Source : Staging.Handle, copy.Texture->Handle,
                                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy.Region);
         copy.Texture->Queued = false;
         copy.Texture->Initialized = true;
@@ -746,6 +794,14 @@ void Vulkan3D::RecordUploads()
         barrier.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
         barrier.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
     }
+    if (CaptureCount)
+    {
+        // Later 2D submissions may overwrite the same capture slots.
+        capture.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+        capture.srcAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+        capture.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        capture.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+    }
     vkCmdPipelineBarrier2(Cmd, &dep);
     Copies.clear();
     UploadBarriers.clear();
@@ -754,7 +810,8 @@ void Vulkan3D::RecordUploads()
 
 void Vulkan3D::PrepareClearBitmap()
 {
-    // CPU-coherent captures use the ordinary integer texture cache.
+    // Both GPU captures and CPU-decoded textures are sampled from the same
+    // integer cache. The normalized GL capture samplers remain valid dummies.
     if (!DummyInteger.Initialized)
     {
         *QueueUpload(DummyInteger, 0) = 0;
@@ -810,7 +867,8 @@ void Vulkan3D::SetVariant(const Polygon& polygon, RenderPolygon& rp, u32& count)
     if (!polygon.IsShadowMask && (GPU3D.RenderDispCnt & 1) && ((param >> 26) & 7))
     {
         ++LookupCount;
-        Textures.GetTexture(param, polygon.TexPalette, variant.Texture, layer, previous);
+        Textures.GetTexture(param, polygon.TexPalette, variant.Texture, layer, previous,
+            [this](Image* image, u32 slot, u32 bitmap) { return QueueCapture(image, slot, bitmap); });
         const auto mode = [param](u32 axis) -> u32 {
             if (!(param & (1u << (16 + axis)))) return 0;
             return (param & (1u << (18 + axis))) ? 2 : 1;
@@ -922,6 +980,8 @@ void Vulkan3D::Dispatch(const MetaUniform& meta, u32 numIndices, bool wbuffer)
     }
     ComputeBarrier();
     dispatch(3 + wbuffer, TilesX * Scale, TilesY * Scale); // Depth, shadows and blending.
+    // This dependency also retires the preceding 2D batch's compute reads
+    // before the final pass overwrites the native output on the same queue.
     ComputeBarrier();
 
     const u32 effects = ((meta.DispCnt >> 5) & 1) | ((meta.DispCnt >> 6) & 2) | ((meta.DispCnt >> 2) & 4);
@@ -965,7 +1025,7 @@ void Vulkan3D::Submit()
     // Reclaim cold arrays only between scenes, when the previous fence is done.
     if (CachedBytes > 128u * 1024 * 1024)
         Textures.Reset();
-    UploadCount = LookupCount = 0;
+    UploadCount = LookupCount = CaptureCount = 0;
     PrepareClearBitmap();
     MetaUniform meta {};
     PrepareUniforms(meta);
@@ -1018,11 +1078,13 @@ void Vulkan3D::Submit()
     BinnedScene = builder.NumIndices != 0;
     ++Stats.submitted;
     Stats.textureUploads += UploadCount;
-    Stats.textureHits += LookupCount - UploadCount;
+    Stats.captureCopies += CaptureCount;
+    Stats.textureHits += LookupCount - UploadCount - CaptureCount;
     LatencyTrace::Mark("vk3d.submitted", meta.NumPolygons);
     LatencyTrace::Mark("vk3d.variants", meta.NumVariants);
     LatencyTrace::Mark("vk3d.texture_uploads", UploadCount);
-    LatencyTrace::Mark("vk3d.texture_hits", LookupCount - UploadCount);
+    LatencyTrace::Mark("vk3d.capture_copies", CaptureCount);
+    LatencyTrace::Mark("vk3d.texture_hits", LookupCount - UploadCount - CaptureCount);
 }
 
 void Vulkan3D::Fail(Failure failure)
@@ -1135,6 +1197,12 @@ bool Vulkan3DHasFailed(const Renderer3D& renderer) noexcept
     return vk && vk->Failed;
 }
 
+bool Vulkan3DOutput(const Renderer3D& renderer, VkDescriptorBufferInfo& output) noexcept
+{
+    const auto* vk = dynamic_cast<const Vulkan3D*>(&renderer);
+    return vk && vk->GetOutput(output);
+}
+
 bool GetVulkan3DStats(const Renderer3D& renderer, Vulkan3DStats& stats) noexcept
 {
     const auto* vk = dynamic_cast<const Vulkan3D*>(&renderer);
@@ -1142,5 +1210,14 @@ bool GetVulkan3DStats(const Renderer3D& renderer, Vulkan3DStats& stats) noexcept
         return false;
     stats = vk->Stats;
     return true;
+}
+
+void Vulkan3DSetCaptureSource(Renderer3D& renderer, const Renderer& source, VulkanCaptureSource lookup) noexcept
+{
+    if (auto* vk = dynamic_cast<Vulkan3D*>(&renderer))
+    {
+        vk->CaptureOwner = &source;
+        vk->CaptureLookup = lookup;
+    }
 }
 }

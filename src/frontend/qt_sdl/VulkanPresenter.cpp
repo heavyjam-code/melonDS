@@ -122,6 +122,7 @@ constexpr const char* kGpuTimeLabels[] =
     X(vkCmdBindDescriptorSets) \
     X(vkCmdBindPipeline) \
     X(vkCmdCopyBufferToImage) \
+    X(vkCmdCopyImage) \
     X(vkCmdDraw) \
     X(vkCmdEndRendering) \
     X(vkCmdPipelineBarrier2) \
@@ -333,6 +334,32 @@ VkResult Created(VkResult res, T& handle)
     return res;
 }
 
+// Device extensions which can be used to measure or reduce latency, for diagnostics. Each of the
+// features has a structure which consists of a single VkBool32.
+struct LatencyExtension
+{
+    const char* name;
+    VkStructureType feature; // VK_STRUCTURE_TYPE_MAX_ENUM if there is none
+};
+
+constexpr LatencyExtension kLatencyExtensions[] =
+{
+    {"VK_KHR_swapchain_maintenance1", VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_EXT},
+    {"VK_EXT_swapchain_maintenance1", VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_EXT},
+    {"VK_KHR_present_id", VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR},
+    {"VK_KHR_present_wait", VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR},
+#ifdef VK_KHR_present_id2
+    {"VK_KHR_present_id2", VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_2_FEATURES_KHR},
+#endif
+#ifdef VK_KHR_present_wait2
+    {"VK_KHR_present_wait2", VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_2_FEATURES_KHR},
+#endif
+    {"VK_NV_low_latency2", VK_STRUCTURE_TYPE_MAX_ENUM},
+#ifdef VK_AMD_anti_lag
+    {"VK_AMD_anti_lag", VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ANTI_LAG_FEATURES_AMD},
+#endif
+};
+
 bool HasExtension(const std::vector<VkExtensionProperties>& extensions, const char* name)
 {
     return std::any_of(extensions.begin(), extensions.end(),
@@ -454,6 +481,9 @@ struct VulkanPresenter::Device
 
     // Returns the queue family to use, or -1 if the device isn't suitable.
     int findQueueFamily(VkPhysicalDevice candidate, VkSurfaceKHR surface, VkQueueFamilyProperties& familyProperties);
+
+    void logLatencyExtensions(const std::vector<VkExtensionProperties>& available,
+        const std::vector<const char*>& enabled) const;
 
     void createPipelineCache(const VkPhysicalDeviceProperties& properties);
     std::vector<uint8_t> loadPipelineCache() const;
@@ -777,6 +807,7 @@ bool VulkanPresenter::Device::createDevice(VkSurfaceKHR surface)
         properties.properties.deviceName, driver.driverName, driver.driverInfo,
         VK_API_VERSION_MAJOR(version), VK_API_VERSION_MINOR(version), VK_API_VERSION_PATCH(version),
         queueFamily, hasPresentFences ? maintenance : "no");
+    logLatencyExtensions(available, extensions);
 
     const char* serial = getenv("MELONDS_VULKAN_SERIAL_PRESENT");
     serialPresents = serial && serial[0] && strcmp(serial, "0");
@@ -824,6 +855,37 @@ bool VulkanPresenter::Device::createDevice(VkSurfaceKHR surface)
     shaderInfo.codeSize = sizeof(kVulkanPresenterFrag);
     shaderInfo.pCode = kVulkanPresenterFrag;
     return check(Created(vkCreateShaderModule(device, &shaderInfo, nullptr, &fragmentShader), fragmentShader), "vkCreateShaderModule");
+}
+
+// This only covers the device. Some of these also depend on what the surface supports.
+void VulkanPresenter::Device::logLatencyExtensions(const std::vector<VkExtensionProperties>& available,
+    const std::vector<const char*>& enabled) const
+{
+    std::string text;
+    for (const LatencyExtension& extension : kLatencyExtensions)
+    {
+        const char* state = "unavailable";
+        if (std::any_of(enabled.begin(), enabled.end(), [&](const char* name) { return !strcmp(name, extension.name); }))
+            state = "enabled";
+        else if (HasExtension(available, extension.name))
+        {
+            struct { VkStructureType sType; void* pNext; VkBool32 supported; } feature {extension.feature, nullptr, VK_TRUE};
+            static_assert(sizeof(feature) == sizeof(VkPhysicalDevicePresentIdFeaturesKHR));
+            if (extension.feature != VK_STRUCTURE_TYPE_MAX_ENUM)
+            {
+                feature.supported = VK_FALSE;
+                VkPhysicalDeviceFeatures2 features {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &feature};
+                vkGetPhysicalDeviceFeatures2(physicalDevice, &features);
+            }
+            state = feature.supported ? "supported" : "feature missing";
+        }
+
+        text += text.empty() ? "" : ", ";
+        text += extension.name;
+        text += "=";
+        text += state;
+    }
+    Log(LogLevel::Info, "Vulkan: latency extensions: %s\n", text.c_str());
 }
 
 void VulkanPresenter::Device::createPipelineCache(const VkPhysicalDeviceProperties& properties)
@@ -1102,6 +1164,9 @@ struct VulkanPresenter::Impl
 
         std::vector<Texture> textures;
 
+        // Keeps the images this copies from alive while it's in flight.
+        std::vector<std::shared_ptr<const void>> sources;
+
         // Only used if tracing is enabled. The label is set if this frame is being timed.
         VkQueryPool queryPool = VK_NULL_HANDLE;
         const char* timeLabel = nullptr;
@@ -1138,13 +1203,17 @@ struct VulkanPresenter::Impl
         VkSurfaceKHR surface = VK_NULL_HANDLE;
     };
 
-    // One texture and its place in the staging buffer. Can be drawn by several layers.
+    // One texture, and where its contents come from. Can be drawn by several layers.
     struct Upload
     {
-        const void* pixels;
         uint32_t width, height;
         bool opaque;
         size_t texture;
+
+        // Either an image, or pixels and their place in the staging buffer
+        const VulkanFrameSource* source;
+        uint32_t sourceLayer;
+        const void* pixels;
         VkDeviceSize offset;
     };
 
@@ -1227,6 +1296,7 @@ struct VulkanPresenter::Impl
     void destroyTexture(Texture& texture);
     VkResult reserveStaging(VkDeviceSize size);
     void destroyStaging();
+    const VulkanFrameSource* usableSource(const Layer& layer) const;
     VkResult upload(const Layer* layers, size_t count, bool allowCreating);
 
     void beginTiming();
@@ -1921,8 +1991,18 @@ void VulkanPresenter::Impl::destroyStaging()
     slot.stagingSize = 0;
 }
 
-// Copies the layers to the staging buffer, and sets up uploads and draws. Returns VK_NOT_READY
-// if it needs to create something, but isn't allowed to.
+// Returns the layer's source, or null if it can't be used and the pixels are needed instead.
+const VulkanFrameSource* VulkanPresenter::Impl::usableSource(const Layer& layer) const
+{
+    const VulkanFrameSource* source = layer.source;
+    bool usable = source && source->device == device->device && source->image && source->owner && layer.opaque
+        && layer.width == VulkanFrameSource::Width && layer.height == VulkanFrameSource::Height
+        && layer.sourceLayer < VulkanFrameSource::Layers;
+    return usable ? source : nullptr;
+}
+
+// Copies CPU-side layers to the staging buffer, and sets up uploads and draws. Returns
+// VK_NOT_READY if it needs to create something, but isn't allowed to.
 VkResult VulkanPresenter::Impl::upload(const Layer* layers, size_t count, bool allowCreating)
 {
     uploads.clear();
@@ -1934,15 +2014,18 @@ VkResult VulkanPresenter::Impl::upload(const Layer* layers, size_t count, bool a
     for (size_t i = 0; i < count; i++)
     {
         const Layer& layer = layers[i];
-        if (!layer.pixels || !layer.width || !layer.height
+        const VulkanFrameSource* source = usableSource(layer);
+        if ((!source && !layer.pixels) || !layer.width || !layer.height
             || layer.width > device->maxTextureSize || layer.height > device->maxTextureSize)
             continue;
 
         // Some layouts show the same screen twice.
         auto existing = std::find_if(uploads.begin(), uploads.end(), [&](const Upload& other)
         {
-            return other.pixels == layer.pixels && other.width == layer.width
-                && other.height == layer.height && other.opaque == layer.opaque;
+            bool same = source
+                ? other.source && other.source->image == source->image && other.sourceLayer == layer.sourceLayer
+                : !other.source && other.pixels == layer.pixels;
+            return same && other.width == layer.width && other.height == layer.height && other.opaque == layer.opaque;
         });
         if (existing != uploads.end())
         {
@@ -1972,9 +2055,10 @@ VkResult VulkanPresenter::Impl::upload(const Layer* layers, size_t count, bool a
         }
         slot.textures[index].age = 0;
 
-        uploads.push_back({layer.pixels, layer.width, layer.height, layer.opaque, index, size});
+        uploads.push_back({layer.width, layer.height, layer.opaque, index, source, layer.sourceLayer, layer.pixels, size});
         draws.push_back({&layer, index});
-        size += VkDeviceSize(layer.width) * layer.height * 4;
+        if (!source)
+            size += VkDeviceSize(layer.width) * layer.height * 4;
     }
 
     if (!allowCreating && size > slot.stagingSize)
@@ -1985,6 +2069,9 @@ VkResult VulkanPresenter::Impl::upload(const Layer* layers, size_t count, bool a
 
     for (const Upload& upload : uploads)
     {
+        if (upload.source)
+            continue;
+
         size_t pixels = size_t(upload.width) * upload.height;
         uint8_t* dst = slot.stagingData + upload.offset;
         if (upload.opaque)
@@ -2002,6 +2089,7 @@ void VulkanPresenter::Impl::beginTiming()
 {
     Device& d = *device;
     slot.timeLabel = nullptr;
+    slot.traceFrame = LatencyTrace::CurrentFrame();
     if (!LatencyTrace::Enabled() || !d.queueProperties.timestampValidBits
         || size_t(traceWindow) >= std::size(kGpuTimeLabels))
         return;
@@ -2018,7 +2106,6 @@ void VulkanPresenter::Impl::beginTiming()
     d.vkCmdResetQueryPool(slot.commandBuffer, slot.queryPool, 0, 2);
     d.vkCmdWriteTimestamp2(slot.commandBuffer, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, slot.queryPool, 0);
     slot.timeLabel = kGpuTimeLabels[traceWindow];
-    slot.traceFrame = LatencyTrace::CurrentFrame();
 }
 
 void VulkanPresenter::Impl::readTiming()
@@ -2097,6 +2184,19 @@ VkResult VulkanPresenter::Impl::record(const SwapchainImage& target)
 
     for (const Upload& upload : uploads)
     {
+        if (upload.source)
+        {
+            // This copies the bits as they are, and the packed value has the same layout as
+            // BGRA8 in memory. Whoever wrote the image has already made it ready for this.
+            VkImageCopy region {};
+            region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, upload.sourceLayer, 1};
+            region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            region.extent = {upload.width, upload.height, 1};
+            d.vkCmdCopyImage(cmd, upload.source->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                slot.textures[upload.texture].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+            continue;
+        }
+
         VkBufferImageCopy region {};
         region.bufferOffset = upload.offset;
         region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
@@ -2219,6 +2319,9 @@ VulkanPresenter::Impl::Status VulkanPresenter::Impl::reclaimFrame()
         return Status::Retry;
 
     slot.inFlight = false;
+    if (!slot.sources.empty())
+        LatencyTrace::Mark("vk_gpu_source_done", LatencyTrace::Detail::Context.Instance, slot.traceFrame, traceWindow);
+    slot.sources.clear();
     readTiming();
 
     for (size_t i = slot.textures.size(); i-- > 0;)
@@ -2254,6 +2357,20 @@ VulkanPresenter::Impl::Status VulkanPresenter::Impl::prepareFrame()
 
 VulkanPresenter::Impl::Status VulkanPresenter::Impl::submitFrame(const BatchItem& item, bool hurry)
 {
+    // Never display a frame which is missing one of the DS screens as if nothing was wrong.
+    for (size_t i = 0; i < item.count; i++)
+    {
+        const Layer& layer = item.layers[i];
+        if ((layer.opaque || layer.source) && !layer.pixels && !usableSource(layer))
+        {
+            Log(LogLevel::Error, "Vulkan: layer %d has no pixels and %s\n", int(i),
+                !layer.source ? "no GPU image" : layer.source->device != device->device
+                    ? "its GPU image belongs to another device" : "its GPU image is not usable");
+            ok = false;
+            return Status::Failed;
+        }
+    }
+
     if (!item.width || !item.height)
         return Status::Retry;
 
@@ -2359,6 +2476,13 @@ VulkanPresenter::Impl::Status VulkanPresenter::Impl::submitFrame(const BatchItem
 
     slot.inFlight = true;
     slot.value = ++lastValue;
+    for (const Upload& upload : uploads)
+    {
+        if (upload.source)
+            slot.sources.push_back(upload.source->owner);
+    }
+    if (!slot.sources.empty())
+        LatencyTrace::Mark("vk_gpu_source", traceWindow);
     return Status::Ok;
 }
 
@@ -2481,6 +2605,8 @@ VulkanPresenter::Device::~Device()
         // Destroying what is still in use isn't allowed, and waiting for longer might hang.
         // This should never happen with a working driver.
         Log(LogLevel::Error, "Vulkan: some resources are still in use, giving up on destroying the device\n");
+        for (std::unique_ptr<Impl>& orphan : orphans)
+            (void)orphan.release(); // it might hold references to images which are in use as well
         return;
     }
 

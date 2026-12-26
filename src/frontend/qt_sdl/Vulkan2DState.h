@@ -27,12 +27,14 @@ namespace melonDS::Vulkan2D
 using uint = std::uint32_t;
 #endif
 
-#define VK2D_BG_PAGES 1024
 #define VK2D_BG_PALETTE_PAGE 1024
 #define VK2D_OBJ_PALETTE_PAGE 1088
 #define VK2D_PAGE_COUNT 1104
 #define VK2D_PAGE_BYTES 512
 #define VK2D_LINES 384
+#define VK2D_BANK_WORDS 32768
+#define VK2D_SCENE_DIRECT 512
+#define VK2D_SCENE_ABORT 1024
 
 struct Scanline2D
 {
@@ -44,6 +46,8 @@ struct Scanline2D
     uint forcedBlank;
     uint layers;
     uint brightness;
+    uint scene;   // X scroll and direct/abort flags
+    uint capture; // DISPCAPCNT for a GPU-mirrored line, otherwise zero
     uint blend;
     uint eva;
     uint evb;
@@ -67,6 +71,6 @@ struct Scanline2D
 };
 
 #ifdef __cplusplus
-static_assert(sizeof(Scanline2D) == (37 + 3 * 256 + VK2D_PAGE_COUNT) * sizeof(uint));
+static_assert(sizeof(Scanline2D) == (39 + 3 * 256 + VK2D_PAGE_COUNT) * sizeof(uint));
 }
 #endif

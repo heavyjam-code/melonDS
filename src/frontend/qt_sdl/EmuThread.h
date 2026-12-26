@@ -181,7 +181,7 @@ private:
     bool vulkanPacing() const { return video.pacing; }
     void prepareVideoFrame();
     melonDS::u32 runGuestFrame();
-    void onFrameReady(const melonDS::SoftwareFrame& frame);
+    void onFrameReady(melonDS::u64 frameID);
     void reportVulkanRenderer();
     int requestedVulkanLevel = 0;
     int activeVulkanLevel = 0;

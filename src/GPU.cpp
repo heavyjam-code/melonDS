@@ -361,10 +361,31 @@ bool GPU::GetFramebuffers(void** top, void** bottom)
 bool GPU::GetSoftwareFrame(SoftwareFrame& frame) const noexcept
 {
     frame = {};
-    if (!CompletedFrameVersion || !Rend->GetSoftwareFrame(frame))
+    const u64 id = FrameProgress.GetCompletedId();
+    if (!id || !Rend->GetSoftwareFrame(frame))
         return false;
 
-    frame.id = CompletedFrameVersion;
+    frame.id = id;
+    return true;
+}
+
+bool GPU::IsPublishingDrawingFrame() const noexcept
+{
+    return FrameProgress.IsPublishing();
+}
+
+u64 GPU::GetPresentationFrameId() const noexcept
+{
+    return FrameProgress.PresentationId();
+}
+
+bool GPU::GetDrawingSoftwareFrame(SoftwareFrame& frame) const noexcept
+{
+    frame = {};
+    if (!FrameProgress.IsPublishing() || !Rend->GetDrawingSoftwareFrame(frame))
+        return false;
+
+    frame.id = FrameProgress.PresentationId();
     return true;
 }
 
@@ -378,8 +399,7 @@ void GPU::SetFrameReadyCallback(FrameReadyCallback callback, void* userdata) noe
 void GPU::InvalidateSoftwareFrame() noexcept
 {
     SetFrameReadyCallback(nullptr, nullptr);
-    CompletedFrameVersion = 0;
-    DrawingFrameVersion = 0;
+    FrameProgress.Invalidate();
     FrameCaptureActive = false;
 }
 
@@ -424,26 +444,27 @@ static s64 HashSoftwarePlane(const u32* pixels) noexcept
 
 void GPU::PublishSoftwareFrame(u32 line) noexcept
 {
-    if (!FrameProgress.Seal(line, CanPublishSoftwareFrame()))
+    if (!FrameProgress.Seal(line, CanPublishSoftwareFrame()) || !Rend->IsDrawingFrameReady())
         return;
 
-    SoftwareFrame frame;
-    if (!Rend->GetDrawingSoftwareFrame(frame))
-        return;
-
-    frame.id = DrawingFrameVersion = ++FrameVersion;
     auto callback = FrameReady;
     void* userdata = FrameReadyData;
     SetFrameReadyCallback(nullptr, nullptr);
 
-    LatencyTrace::Mark("gpu.frame.ready", static_cast<s64>(frame.id));
-    callback(userdata, frame);
+    const u64 frameID = FrameProgress.BeginPublication();
+    LatencyTrace::Mark("gpu.frame.ready", static_cast<s64>(frameID));
+    callback(userdata, frameID);
 
     if (FrameHashTracingEnabled())
     {
-        LatencyTrace::Mark("frame.hash.early.top", HashSoftwarePlane(frame.planes[0]));
-        LatencyTrace::Mark("frame.hash.early.bottom", HashSoftwarePlane(frame.planes[1]));
+        SoftwareFrame frame;
+        if (GetDrawingSoftwareFrame(frame))
+        {
+            LatencyTrace::Mark("frame.hash.early.top", HashSoftwarePlane(frame.planes[0]));
+            LatencyTrace::Mark("frame.hash.early.bottom", HashSoftwarePlane(frame.planes[1]));
+        }
     }
+    FrameProgress.EndPublication();
 }
 
 void GPU::TraceCompletedSoftwareFrame() const noexcept
@@ -1243,9 +1264,7 @@ void GPU::DisplayFIFO(u32 x) noexcept
 
 void GPU::StartFrame() noexcept
 {
-    DrawingFrameVersion = 0;
-    if (FrameReady)
-        FrameProgress.Begin(CanPublishSoftwareFrame());
+    FrameProgress.Begin(FrameReady && CanPublishSoftwareFrame());
 
     ScreensEnabled = !!(NDS.PowerControl9 & (1<<0));
 
@@ -1310,8 +1329,7 @@ void GPU::StartHBlank(u32 line) noexcept
 void GPU::FinishFrame(u32 lines) noexcept
 {
     Rend->SwapBuffers();
-    CompletedFrameVersion = DrawingFrameVersion ? DrawingFrameVersion : ++FrameVersion;
-    DrawingFrameVersion = 0;
+    FrameProgress.Finish();
     SetFrameReadyCallback(nullptr, nullptr);
 
     TotalScanlines = lines;

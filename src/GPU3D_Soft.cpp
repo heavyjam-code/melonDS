@@ -19,6 +19,7 @@
 #include "GPU3D_Soft.h"
 
 #include <algorithm>
+#include <cassert>
 #include <stdio.h>
 #include <string.h>
 #include "NDS.h"
@@ -1759,10 +1760,15 @@ void SoftRenderer3D::RenderFrame()
         Platform::Semaphore_Post(Sema_RenderStart);
     }
     else if (!FrameIdentical)
-    {
-        ClearBuffers();
-        RenderPolygons(false, &GPU3D.RenderPolygonRAM[0], GPU3D.RenderNumPolygons);
-    }
+        RenderLatchedFrame();
+}
+
+void SoftRenderer3D::RenderLatchedFrame()
+{
+    assert(!RenderThreadRunning.load(std::memory_order_relaxed));
+    FrameIdentical = false;
+    ClearBuffers();
+    RenderPolygons(false, &GPU3D.RenderPolygonRAM[0], GPU3D.RenderNumPolygons);
 }
 
 void SoftRenderer3D::RestartFrame()

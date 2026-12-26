@@ -597,16 +597,16 @@ u32 EmuThread::runGuestFrame()
     u32 lines;
     if (video.early && earlyReady && !earlyDisabled)
     {
-        // The callback borrows both planes only until it returns. The core
+        // The drawing pair is available only during the callback. The core
         // may leave RunFrame without VBlank, e.g. when the guest sleeps.
         struct ClearCallback
         {
             GPU& gpu;
             ~ClearCallback() { gpu.SetFrameReadyCallback(nullptr, nullptr); }
         } clear {nds.GPU};
-        nds.GPU.SetFrameReadyCallback([](void* data, const SoftwareFrame& frame)
+        nds.GPU.SetFrameReadyCallback([](void* data, u64 frameID)
         {
-            static_cast<EmuThread*>(data)->onFrameReady(frame);
+            static_cast<EmuThread*>(data)->onFrameReady(frameID);
         }, this);
         lines = nds.RunFrame();
     }
@@ -618,14 +618,14 @@ u32 EmuThread::runGuestFrame()
     return lines;
 }
 
-void EmuThread::onFrameReady(const SoftwareFrame& frame)
+void EmuThread::onFrameReady(u64 frameID)
 {
     using namespace std::chrono;
-    LatencyTrace::Mark("vk.early.begin", frame.id);
+    LatencyTrace::Mark("vk.early.begin", frameID);
     const auto start = steady_clock::now();
-    earlyPresented = emuInstance->presentEarly(frame);
+    earlyPresented = emuInstance->presentEarly();
     const auto elapsed = steady_clock::now() - start;
-    LatencyTrace::Mark(earlyPresented ? "vk.early.presented" : "vk.early.retry", frame.id);
+    LatencyTrace::Mark(earlyPresented ? "vk.early.presented" : "vk.early.retry", frameID);
 
     // Repeated WSI stalls inside guest execution can disrupt audio and
     // scanline timing. Allow isolated resize stalls and retry on re-enable.

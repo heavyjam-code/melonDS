@@ -28,6 +28,7 @@
 #include "Platform.h"
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cstring>
 #include <utility>
@@ -41,7 +42,8 @@ constexpr u32 Height = SoftwareFrame::Height;
 constexpr u32 PlaneBytes = Width * Height * sizeof(u32);
 constexpr u32 PageBytes = VRAMDirtyGranularity;
 constexpr u32 PoolBytes = 8 * 1024 * 1024;
-constexpr u32 InputBytes = VK2D_LINES * sizeof(Scanline2D) + PoolBytes;
+constexpr u32 BankBytes = VK2D_BANK_WORDS * sizeof(u32);
+constexpr u32 InputBytes = VK2D_LINES * sizeof(Scanline2D) + BankBytes + PoolBytes;
 static_assert(PageBytes == VK2D_PAGE_BYTES);
 static_assert(VK2D_LINES == 2 * Height);
 
@@ -66,6 +68,24 @@ struct HostBuffer
     bool coherent = false;
 };
 
+// A window may still be copying the last image when the renderer changes.
+// The presenter retires this token before destroying its device. Holding the
+// device owner here would create a reference cycle through the window slots.
+struct ScreenImage
+{
+    VkDevice device {};
+    VkImage image {};
+    VkDeviceMemory memory {};
+    PFN_vkDestroyImage destroy {};
+    PFN_vkFreeMemory release {};
+
+    ~ScreenImage()
+    {
+        if (image) destroy(device, image, nullptr);
+        if (memory) release(device, memory, nullptr);
+    }
+};
+
 // A single fence retires exactly this batch, including its image-to-host copy.
 // All resources are allocated at startup. Partial initialization is destructible.
 class Compositor
@@ -77,9 +97,13 @@ public:
     Compositor& operator=(const Compositor&) = delete;
 
     bool Init();
-    bool Dispatch(u32 first, u32 rows);
+    bool Dispatch(u32 first, u32 rows, const VkDescriptorBufferInfo& scene);
+    bool Finish();
+    VulkanFrameSource FrameSource() const { return {device, screens, imageOwner}; }
     Scanline2D* Lines() const { return static_cast<Scanline2D*>(input.data); }
-    u8* Pages() const { return reinterpret_cast<u8*>(Lines() + VK2D_LINES); }
+    u8* OriginalBank() const { return reinterpret_cast<u8*>(Lines() + VK2D_LINES); }
+    u8* Pages() const { return OriginalBank() + BankBytes; }
+    VkBuffer CaptureBuffer() const { return captureBuffer; }
     const u32* Plane(u32 index) const { return static_cast<const u32*>(output.data) + index * Width * Height; }
 
 private:
@@ -92,8 +116,10 @@ private:
     VkDevice device;
     VkPhysicalDeviceMemoryProperties memoryProperties {};
     HostBuffer input, output;
+    VkBuffer captureBuffer = VK_NULL_HANDLE;
+    VkDeviceMemory captureMemory = VK_NULL_HANDLE;
     VkImage screens = VK_NULL_HANDLE;
-    VkDeviceMemory screenMemory = VK_NULL_HANDLE;
+    std::shared_ptr<ScreenImage> imageOwner;
     VkImageView screenView = VK_NULL_HANDLE;
     VkDescriptorSetLayout setLayout = VK_NULL_HANDLE;
     VkDescriptorPool descriptorPool = VK_NULL_HANDLE;
@@ -103,7 +129,7 @@ private:
     VkCommandPool commandPool = VK_NULL_HANDLE;
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     VkFence fence = VK_NULL_HANDLE;
-    bool submitted = false;
+    bool submitted = false, initialized = false;
 
 #define VK2D_DECLARE(name) PFN_vk##name name = nullptr;
     VK2D_FUNCTIONS(VK2D_DECLARE)
@@ -121,8 +147,9 @@ Compositor::~Compositor()
     if (descriptorPool) DestroyDescriptorPool(device, descriptorPool, nullptr);
     if (setLayout) DestroyDescriptorSetLayout(device, setLayout, nullptr);
     if (screenView) DestroyImageView(device, screenView, nullptr);
-    if (screens) DestroyImage(device, screens, nullptr);
-    if (screenMemory) FreeMemory(device, screenMemory, nullptr);
+    imageOwner.reset();
+    if (captureBuffer) DestroyBuffer(device, captureBuffer, nullptr);
+    if (captureMemory) FreeMemory(device, captureMemory, nullptr);
     for (HostBuffer* host : {&input, &output})
     {
         if (host->data) UnmapMemory(device, host->memory);
@@ -177,6 +204,10 @@ bool Compositor::CreateHostBuffer(HostBuffer& host, VkDeviceSize bytes, VkBuffer
 
 bool Compositor::CreateScreens()
 {
+    imageOwner = std::make_shared<ScreenImage>();
+    imageOwner->device = device;
+    imageOwner->destroy = DestroyImage;
+    imageOwner->release = FreeMemory;
     VkImageCreateInfo info {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     info.imageType = VK_IMAGE_TYPE_2D;
     info.format = VK_FORMAT_R32_UINT;
@@ -188,10 +219,11 @@ bool Compositor::CreateScreens()
     info.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     if (CreateImage(device, &info, nullptr, &screens) != VK_SUCCESS)
         return false;
+    imageOwner->image = screens;
     VkMemoryRequirements req {};
     GetImageMemoryRequirements(device, screens, &req);
-    if (!Allocate(req, screenMemory, nullptr) ||
-        BindImageMemory(device, screens, screenMemory, 0) != VK_SUCCESS)
+    if (!Allocate(req, imageOwner->memory, nullptr) ||
+        BindImageMemory(device, screens, imageOwner->memory, 0) != VK_SUCCESS)
         return false;
 
     VkImageViewCreateInfo imageView {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
@@ -207,15 +239,17 @@ bool Compositor::CreatePipeline()
     VkDescriptorSetLayoutBinding bindings[] = {
         {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
     };
     VkDescriptorSetLayoutCreateInfo layout {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    layout.bindingCount = 2;
+    layout.bindingCount = 4;
     layout.pBindings = bindings;
     if (CreateDescriptorSetLayout(device, &layout, nullptr, &setLayout) != VK_SUCCESS)
         return false;
 
     VkDescriptorPoolSize types[] = {
-        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1},
+        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 3},
         {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1},
     };
     VkDescriptorPoolCreateInfo pool {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
@@ -233,9 +267,10 @@ bool Compositor::CreatePipeline()
         return false;
 
     VkDescriptorBufferInfo data {input.buffer, 0, InputBytes};
+    VkDescriptorBufferInfo capture {captureBuffer, 0, 2 * BankBytes};
     VkDescriptorImageInfo image {VK_NULL_HANDLE, screenView, VK_IMAGE_LAYOUT_GENERAL};
-    VkWriteDescriptorSet writes[2] {};
-    for (u32 i = 0; i < 2; ++i)
+    VkWriteDescriptorSet writes[4] {};
+    for (u32 i = 0; i < 4; ++i)
     {
         writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         writes[i].dstSet = set;
@@ -245,7 +280,9 @@ bool Compositor::CreatePipeline()
     }
     writes[0].pBufferInfo = &data;
     writes[1].pImageInfo = &image;
-    UpdateDescriptorSets(device, 2, writes, 0, nullptr);
+    writes[2].pBufferInfo = &data; // valid unused binding with software 3D
+    writes[3].pBufferInfo = &capture;
+    UpdateDescriptorSets(device, 4, writes, 0, nullptr);
 
     VkPipelineLayoutCreateInfo pipelineInfo {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     pipelineInfo.setLayoutCount = 1;
@@ -296,7 +333,16 @@ bool Compositor::Init()
         properties.limits.maxStorageBufferRange < InputBytes)
         return false;
 
-    if (!CreateHostBuffer(input, InputBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) ||
+    VkBufferCreateInfo capture {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    capture.size = 2 * BankBytes;
+    capture.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    if (CreateBuffer(device, &capture, nullptr, &captureBuffer) != VK_SUCCESS)
+        return false;
+    VkMemoryRequirements req {};
+    GetBufferMemoryRequirements(device, captureBuffer, &req);
+    if (!Allocate(req, captureMemory, nullptr) ||
+        BindBufferMemory(device, captureBuffer, captureMemory, 0) != VK_SUCCESS ||
+        !CreateHostBuffer(input, InputBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) ||
         !CreateHostBuffer(output, 2 * PlaneBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT) ||
         !CreateScreens() || !CreatePipeline())
         return false;
@@ -314,14 +360,23 @@ bool Compositor::Init()
            CreateFence(device, &fenceInfo, nullptr, &fence) == VK_SUCCESS;
 }
 
-bool Compositor::Dispatch(u32 first, u32 rows)
+bool Compositor::Dispatch(u32 first, u32 rows, const VkDescriptorBufferInfo& scene)
 {
-    assert(rows > 0 && first + rows <= Height);
+    assert(!submitted && rows > 0 && first + rows <= Height);
     VkMappedMemoryRange range {VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
     range.memory = input.memory;
     range.size = VK_WHOLE_SIZE;
     if (!input.coherent && FlushMappedMemoryRanges(device, 1, &range) != VK_SUCCESS)
         return false;
+
+    const VkDescriptorBufferInfo fallback {input.buffer, 0, PlaneBytes};
+    VkWriteDescriptorSet write {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    write.dstSet = set;
+    write.dstBinding = 2;
+    write.descriptorCount = 1;
+    write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    write.pBufferInfo = scene.buffer ? &scene : &fallback;
+    UpdateDescriptorSets(device, 1, &write, 0, nullptr);
 
     VkCommandBufferBeginInfo begin {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -334,11 +389,17 @@ bool Compositor::Dispatch(u32 first, u32 rows)
     barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     barrier.image = screens;
     barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 2};
-    barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    barrier.oldLayout = initialized ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
+    barrier.srcAccessMask = initialized ? VK_ACCESS_TRANSFER_READ_BIT : 0;
     barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
     barrier.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-    CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                       0, 0, nullptr, 0, nullptr, 1, &barrier);
+    // The scene may have been submitted by the previous line-215 workload.
+    // A previous capture can still be the source of a texture upload.
+    VkMemoryBarrier sceneReady {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    sceneReady.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+    sceneReady.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &sceneReady, 0, nullptr, 1, &barrier);
     CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
     CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout, 0, 1, &set, 0, nullptr);
     CmdDispatch(cmd, Width / 64, rows * 2, 1);
@@ -371,13 +432,24 @@ bool Compositor::Dispatch(u32 first, u32 rows)
     if (QueueSubmit(view.queue, 1, &submit, fence) != VK_SUCCESS)
         return false;
     submitted = true;
+    initialized = true;
+    return true;
+}
+
+bool Compositor::Finish()
+{
+    if (!submitted)
+        return true;
+    LatencyTrace::Mark("vk.2d.wait.begin");
     if (WaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS)
         return false;
     submitted = false;
+    VkMappedMemoryRange range {VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
     range.memory = output.memory;
+    range.size = VK_WHOLE_SIZE;
     if (!output.coherent && InvalidateMappedMemoryRanges(device, 1, &range) != VK_SUCCESS)
         return false;
-    LatencyTrace::Mark("vk.2d.complete", rows);
+    LatencyTrace::Mark("vk.2d.wait.end");
     return true;
 }
 
@@ -410,10 +482,23 @@ struct PageTable
     }
 };
 
+// A GPU copy is an optional mirror of a physical capture bank. The native
+// CPU data is always authoritative, including untouched and wrapped rows.
+// Publish only after every captured line has been submitted on the queue.
+struct CaptureMirror
+{
+    std::array<u16, BankBytes / sizeof(u16)> native;
+    u32 control = 0, bank = 0, width = 0, height = 0, written = 0;
+    bool collecting = false, ready = false;
+
+    void Invalidate() { collecting = ready = false; }
+};
+
 class VulkanRenderer final : public SoftRenderer
 {
 public:
     VulkanRenderer(NDS& nds, const VulkanDeviceView& view) : SoftRenderer(nds), compositor(view) {}
+    ~VulkanRenderer() override;
     bool Initialize(const VulkanDeviceView& view, bool compute3D);
     void Reset() override;
     void Stop() override;
@@ -421,29 +506,60 @@ public:
     void Start3DRendering() override;
     void Finish3DRendering() override;
     void DrawScanline(u32 line) override;
-    void VBlank() override { Flush(); }
+    void VBlank() override;
     void SwapBuffers() override;
+    bool GetFramebuffers(void** top, void** bottom) override;
     int Level() const { return !active ? 0 : standby3D ? 2 : 1; }
+    bool Stats(Vulkan3DStats& stats) const { return GetVulkan3DStats(*Rend3D, stats); }
+    bool FrameSource(VulkanFrameSource& source) const noexcept;
 
 private:
+    bool IsDrawingFrameReady() const noexcept override { return !failedFrame; }
+    bool GetSoftwareFrame(SoftwareFrame& frame) const noexcept override
+    {
+        const_cast<VulkanRenderer*>(this)->Resolve();
+        return validFront && SoftRenderer::GetSoftwareFrame(frame);
+    }
     bool GetDrawingSoftwareFrame(SoftwareFrame& frame) const noexcept override
     {
+        const_cast<VulkanRenderer*>(this)->Resolve();
         return !failedFrame && SoftRenderer::GetDrawingSoftwareFrame(frame);
     }
     void ResetBatch();
-    void Flush();
+    void Flush(bool defer = false);
+    void Resolve();
+    void Fail2D();
     bool Check3D(bool forceSoftware = false);
+    void PrepareMirror(u32 row, bool writeCapture);
+    void StoreMirror();
+    bool LookupCapture(u32 texParam, VkDescriptorBufferInfo& source) const noexcept;
     void UpdateVRAM(u32 engine);
     void Record(Scanline2D& dst, melonDS::GPU2D& regs, u32 row, bool capture2D);
 
     Compositor compositor;
     SoftRenderer2D* engines[2] {};
-    std::unique_ptr<Renderer3D> standby3D;
+    std::unique_ptr<SoftRenderer3D> standby3D;
+    VkDescriptorBufferInfo scene {};
+    bool sceneChecked = false;
+    CaptureMirror mirror;
     PageTable tables[2];
     u32 first = 0, rows = 0, used = 0;
+    u32* pendingDestination[2] {};
+    u32 pendingFirst = 0, pendingRows = 0, consecutiveRows = 0;
+    bool nativePair = false, drawingPair = false;
+    bool validFront = false;
     bool active = true;
     bool failedFrame = false;
 };
+
+VulkanRenderer::~VulkanRenderer()
+{
+    compositor.Finish();
+    // Pending 3D uploads can refer to this compositor's capture buffer.
+    // The base class otherwise destroys Rend3D after the derived members.
+    if (standby3D)
+        Rend3D.reset();
+}
 
 bool VulkanRenderer::Initialize(const VulkanDeviceView& view, bool compute3D)
 {
@@ -453,13 +569,21 @@ bool VulkanRenderer::Initialize(const VulkanDeviceView& view, bool compute3D)
         return false;
     if (compute3D)
     {
+        auto* reference = dynamic_cast<SoftRenderer3D*>(Rend3D.get());
+        if (!reference)
+            return false;
         auto renderer = CreateVulkan3D(GPU.GPU3D, view);
         if (renderer)
         {
             // Keep an unthreaded, uninitialized reference for a device failure.
             // Threaded software rendering can be selected again on reconfigure.
-            standby3D = std::move(Rend3D);
+            Rend3D.release();
+            standby3D.reset(reference);
             Rend3D = std::move(renderer);
+            Vulkan3DSetCaptureSource(*Rend3D, *this,
+                [](const Renderer& source, u32 param, VkDescriptorBufferInfo& buffer) noexcept {
+                    return static_cast<const VulkanRenderer&>(source).LookupCapture(param, buffer);
+                });
         }
         else
         {
@@ -475,20 +599,29 @@ bool VulkanRenderer::Check3D(bool forceSoftware)
     if (!standby3D || (!forceSoftware && !Vulkan3DHasFailed(*Rend3D)))
         return false;
 
+    // A previous 2D submission may still be reading the scene buffer.
+    Resolve();
+    if (!standby3D)
+        return true;
     LatencyTrace::Mark("vk.3d.fallback");
     Platform::Log(Platform::Warn, "Vulkan renderer failed, replaying the scene in software.\n");
+    scene = {};
+    mirror.Invalidate();
+    // Vulkan already latched the flat textures and palettes before submitting
+    // this scene. Refreshing them now could consume writes for the next scene.
+    // Even a repeated scene needs its first software image.
+    standby3D->Reset();
+    standby3D->RenderLatchedFrame();
     Rend3D = std::move(standby3D);
-    Rend3D->Reset();
-    // A repeated scene has no previous software image to reuse. Keep this
-    // retry synchronous, even if the failure happened during GetLine().
-    const bool repeated = std::exchange(GPU.GPU3D.RenderFrameIdentical, false);
-    Rend3D->RenderFrame();
-    GPU.GPU3D.RenderFrameIdentical = repeated;
     return true;
 }
 
 void VulkanRenderer::Start3DRendering()
 {
+    // VCOUNT can skip VBlank. Consume any previous scene before overwriting it.
+    Flush();
+    sceneChecked = false;
+    scene = {};
     Rend3D->RenderFrame();
     Check3D();
 }
@@ -509,14 +642,24 @@ void VulkanRenderer::ResetBatch()
 
 void VulkanRenderer::Reset()
 {
+    Resolve();
     ResetBatch();
+    consecutiveRows = 0;
+    nativePair = drawingPair = validFront = false;
+    sceneChecked = false;
+    scene = {};
+    mirror.Invalidate();
     failedFrame = false;
     SoftRenderer::Reset();
 }
 
 void VulkanRenderer::Stop()
 {
+    Resolve();
     ResetBatch();
+    consecutiveRows = 0;
+    nativePair = drawingPair = validFront = false;
+    mirror.Invalidate();
     failedFrame = false;
     SoftRenderer::Stop();
 }
@@ -524,9 +667,37 @@ void VulkanRenderer::Stop()
 void VulkanRenderer::PreSavestate()
 {
     Flush();
+    Resolve();
+    nativePair = drawingPair = false;
+    consecutiveRows = 0;
+    mirror.Invalidate();
     if (standby3D)
         Finish3DRendering();
     SoftRenderer::PreSavestate();
+}
+
+bool VulkanRenderer::GetFramebuffers(void** top, void** bottom)
+{
+    Resolve();
+    return SoftRenderer::GetFramebuffers(top, bottom);
+}
+
+bool VulkanRenderer::FrameSource(VulkanFrameSource& source) const noexcept
+{
+    if (!active || !nativePair || drawingPair != GPU.IsPublishingDrawingFrame() ||
+        !GPU.GetPresentationFrameId())
+        return false;
+    source = compositor.FrameSource();
+    return true;
+}
+
+void VulkanRenderer::VBlank()
+{
+    // The presenter can copy the sealed pair immediately on this queue. A
+    // CPU consumer waits on demand, or the next batch retires the upload.
+    const bool complete = active && rows && consecutiveRows == Height && !GPU.GPU3D.AbortFrame;
+    Flush(complete);
+    nativePair = drawingPair = complete && !failedFrame;
 }
 
 void VulkanRenderer::SwapBuffers()
@@ -534,33 +705,129 @@ void VulkanRenderer::SwapBuffers()
     // A guest can jump over VBlank by changing VCOUNT. Complete any remaining
     // visible rows before the core's single internal swap in that case.
     Flush();
+    nativePair = nativePair && drawingPair && !failedFrame && !GPU.GPU3D.AbortFrame;
+    drawingPair = false;
+    consecutiveRows = 0;
+    validFront = !failedFrame;
     if (!failedFrame)
         SoftRenderer::SwapBuffers();
     failedFrame = false;
 }
 
-void VulkanRenderer::Flush()
+void VulkanRenderer::Flush(bool defer)
 {
     if (!rows)
         return;
 
-    if (compositor.Dispatch(first, rows))
+    if (compositor.Dispatch(first, rows, scene))
     {
+        pendingFirst = first;
+        pendingRows = rows;
         for (u32 screen = 0; screen < 2; ++screen)
-            std::memcpy(DrawingPlane(screen) + first * Width, compositor.Plane(screen) + first * Width,
-                        rows * SoftwareFrame::StrideBytes);
+            pendingDestination[screen] = DrawingPlane(screen);
+        if (mirror.collecting && mirror.written == mirror.height)
+        {
+            mirror.collecting = false;
+            mirror.ready = true;
+            LatencyTrace::Mark("vk.2d.capture.ready", mirror.bank);
+        }
+        if (!defer)
+            Resolve();
     }
     else
-    {
-        // No historical register/VRAM state is replayed from the live GPU.
-        // Retain the last complete pair, then draw future frames in software.
-        failedFrame = true;
-        active = false;
-        LatencyTrace::Mark("vk.2d.fallback");
-        Platform::Log(Platform::Warn, "Vulkan 2D submission failed, using software rendering.\n");
-        Check3D(true);
-    }
+        Fail2D();
     ResetBatch();
+}
+
+void VulkanRenderer::Resolve()
+{
+    if (!pendingRows)
+        return;
+    const u32 count = std::exchange(pendingRows, 0u);
+    if (!compositor.Finish())
+    {
+        const bool swapped = pendingDestination[0] != DrawingPlane(0);
+        Fail2D();
+        if (swapped)
+        {
+            SoftRenderer::SwapBuffers();
+            validFront = false;
+            failedFrame = false;
+        }
+        return;
+    }
+    for (u32 screen = 0; screen < 2; ++screen)
+        std::memcpy(pendingDestination[screen] + pendingFirst * Width,
+                    compositor.Plane(screen) + pendingFirst * Width, count * SoftwareFrame::StrideBytes);
+    LatencyTrace::Mark("vk.2d.complete", count);
+}
+
+void VulkanRenderer::Fail2D()
+{
+    // Preserve the last complete pair. Old register/VRAM state cannot be
+    // replayed from the live GPU when submission or a deferred wait fails.
+    failedFrame = true;
+    active = nativePair = drawingPair = false;
+    mirror.Invalidate();
+    LatencyTrace::Mark("vk.2d.fallback");
+    Platform::Log(Platform::Warn, "Vulkan 2D submission failed, using software rendering.\n");
+    Check3D(true);
+}
+
+void VulkanRenderer::PrepareMirror(u32 row, bool writeCapture)
+{
+    const u32 control = GPU.CaptureCnt;
+    const bool eligible = standby3D && writeCapture && GPU.VCount == row &&
+        (control >> 29) == 4 && ((GPU.GPU2D_A.DispCnt >> 16) & 3) == 1 &&
+        (!(control & (1u << 24)) || scene.buffer);
+    if (row == 0 && eligible)
+    {
+        mirror.Invalidate();
+        const u32 size = (control >> 20) & 3;
+        mirror.bank = (control >> 16) & 3;
+        mirror.width = size ? 256 : 128;
+        mirror.height = size ? 64 * size : 128;
+        mirror.written = 0;
+        mirror.control = control;
+        mirror.collecting = true;
+        std::memcpy(mirror.native.data(), GPU.VRAM[mirror.bank], BankBytes);
+        std::memcpy(compositor.OriginalBank(), mirror.native.data(), BankBytes);
+    }
+    else if (mirror.collecting && mirror.written < mirror.height &&
+             (!eligible || control != mirror.control || row != mirror.written))
+        mirror.Invalidate();
+}
+
+void VulkanRenderer::StoreMirror()
+{
+    const u32 offset = ((((mirror.control >> 18) & 3) << 14) + mirror.written * mirror.width) & 0xffff;
+    std::memcpy(mirror.native.data() + offset, GPU.VRAM[mirror.bank] + 2 * offset, 2 * mirror.width);
+    ++mirror.written;
+}
+
+bool VulkanRenderer::LookupCapture(u32 texParam, VkDescriptorBufferInfo& source) const noexcept
+{
+    if (!mirror.ready || ((texParam >> 26) & 7) != 7)
+        return false;
+
+    const u32 addr = (texParam & 0xffff) * 8;
+    const u32 offset = addr & (BankBytes - 1);
+    const u32 width = 8u << ((texParam >> 20) & 7);
+    const u32 height = 8u << ((texParam >> 23) & 7);
+    const u32 length = width * height * sizeof(u16);
+    // Texture cache update has already materialized the currently mapped
+    // bytes. Check the entire requested range, catching DMA, partial CPU
+    // writes, aliases and changes to the non-captured tail of a 256x256 map.
+    if (GPU.VRAMMap_Texture[addr / BankBytes] != (1u << mirror.bank) ||
+        length > BankBytes - offset ||
+        std::memcmp(GPU.VRAMFlat_Texture + addr, mirror.native.data() + offset / sizeof(u16), length) != 0)
+    {
+        LatencyTrace::Mark("vk.2d.capture.miss", addr);
+        return false;
+    }
+    source = {compositor.CaptureBuffer(), 2 * offset, 2 * length};
+    LatencyTrace::Mark("vk.2d.capture.hit", addr);
+    return true;
 }
 
 void VulkanRenderer::UpdateVRAM(u32 engine)
@@ -605,6 +872,9 @@ void VulkanRenderer::Record(Scanline2D& dst, melonDS::GPU2D& regs, u32 row, bool
     dst.forcedBlank = regs.ForcedBlank;
     dst.layers = regs.LayerEnable;
     dst.brightness = engine ? GPU.MasterBrightnessB : GPU.MasterBrightnessA;
+    dst.scene = scene.buffer ? VK2D_SCENE_DIRECT | (GPU.GPU3D.GetRenderXPos() & 511u) |
+        (GPU.GPU3D.AbortFrame ? VK2D_SCENE_ABORT : 0u) : 0u;
+    dst.capture = !engine && mirror.collecting && mirror.written < mirror.height ? mirror.control : 0u;
     dst.blend = regs.BlendCnt;
     dst.eva = regs.EVA;
     dst.evb = regs.EVB;
@@ -625,7 +895,7 @@ void VulkanRenderer::Record(Scanline2D& dst, melonDS::GPU2D& regs, u32 row, bool
         }
         else if (mode == 3)
             std::memcpy(dst.source, GPU.DispFIFOBuffer, Width * sizeof(u16));
-        else if (regs.DispCnt & 8)
+        else if ((regs.DispCnt & 8) && !scene.buffer)
             std::memcpy(dst.source, Output3D, Width * sizeof(u32));
     }
 
@@ -683,6 +953,12 @@ void VulkanRenderer::Record(Scanline2D& dst, melonDS::GPU2D& regs, u32 row, bool
 
 void VulkanRenderer::DrawScanline(u32 row)
 {
+    Resolve();
+    nativePair = drawingPair = false;
+    if (row == consecutiveRows && GPU.VCount == row)
+        ++consecutiveRows;
+    else
+        consecutiveRows = Height + 1;
     // Reserve enough room for both engines even if a remap invalidated all
     // pages. A discontinuity starts a new contiguous image-copy range too.
     constexpr u32 MaxRowBytes = 2 * VK2D_PAGE_COUNT * PageBytes;
@@ -694,15 +970,28 @@ void VulkanRenderer::DrawScanline(u32 row)
         return;
     }
 
-    Output3D = Rend3D->GetLine(GPU.VCount);
-    if (Check3D())
-        Output3D = Rend3D->GetLine(GPU.VCount);
-
     const u32 capture = GPU.CaptureCnt;
     const u32 size = (capture >> 20) & 3;
     const bool writeCapture = GPU.CaptureEnable && GPU.VCount < (size ? size * 64 : 128) &&
         (GPU.VRAMMap_LCDC & (1u << ((capture >> 16) & 3)));
     const bool capture2D = writeCapture && ((capture >> 29) & 3) != 1 && !(capture & (1u << 24));
+
+    if (standby3D && !sceneChecked)
+    {
+        // Validate binning/overflow on the scene's fence. Its pixels stay in
+        // the storage buffer, including when a scene is reused across frames.
+        Finish3DRendering();
+        if (standby3D && Vulkan3DOutput(*Rend3D, scene))
+            LatencyTrace::Mark("vk.2d.scene.direct");
+        sceneChecked = true;
+    }
+    if (!scene.buffer || writeCapture)
+    {
+        Output3D = Rend3D->GetLine(GPU.VCount);
+        if (Check3D())
+            Output3D = Rend3D->GetLine(GPU.VCount);
+    }
+    PrepareMirror(row, writeCapture);
 
     if (!rows)
         first = row;
@@ -718,6 +1007,8 @@ void VulkanRenderer::DrawScanline(u32 row)
     {
         LatencyTrace::Mark("vk.2d.capture", GPU.VCount);
         DoCapture(GPU.VCount);
+        if (mirror.collecting && mirror.written < mirror.height)
+            StoreMirror();
     }
 }
 
@@ -739,5 +1030,17 @@ int VulkanRendererLevel(const Renderer& renderer) noexcept
 {
     const auto* vulkan = dynamic_cast<const Vulkan2D::VulkanRenderer*>(&renderer);
     return vulkan ? vulkan->Level() : 0;
+}
+
+bool GetVulkan3DStats(const Renderer& renderer, Vulkan3DStats& stats) noexcept
+{
+    const auto* vulkan = dynamic_cast<const Vulkan2D::VulkanRenderer*>(&renderer);
+    return vulkan && vulkan->Stats(stats);
+}
+
+bool GetVulkanFrameSource(const Renderer& renderer, VulkanFrameSource& frame) noexcept
+{
+    const auto* vulkan = dynamic_cast<const Vulkan2D::VulkanRenderer*>(&renderer);
+    return vulkan && vulkan->FrameSource(frame);
 }
 }

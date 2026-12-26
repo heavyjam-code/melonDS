@@ -20,8 +20,7 @@
 #define SCREENPANELVULKAN_H
 
 #include "Screen.h"
-#include "SoftwareFrame.h"
-#include "VulkanPresenter.h"
+#include "VulkanDeviceView.h"
 
 #include <vector>
 
@@ -34,7 +33,7 @@ public:
     void refreshScene();
     void drawScreen() override;
     bool prepareFrame();
-    VulkanPresenter::Result presentFrame(const melonDS::SoftwareFrame* early = nullptr);
+    VulkanPresenter::Result presentFrame();
     static void presentWindows(ScreenPanelVulkan** panels, size_t count);
 
 private:
@@ -43,7 +42,7 @@ private:
     bool event(QEvent* event) override;
     void setupScreenLayout() override;
     void osdRenderItem(OSDItem* item) override;
-    bool buildLayers(VulkanPresenter::BatchItem& item, const melonDS::SoftwareFrame* early);
+    bool buildLayers(VulkanPresenter::BatchItem& item);
     void finishPresent(VulkanPresenter::Result result);
     void requestFallback();
 
@@ -79,6 +78,8 @@ private:
     std::unique_ptr<VulkanPresenter> presenter;
     // The presenter owns the device. Use its identity only for batching.
     const VulkanPresenter::Device* deviceId = nullptr;
+    VkDevice renderDevice = VK_NULL_HANDLE;
+    VulkanFrameSource submittedSource;
     std::shared_ptr<const Scene> submittedScene;
     std::vector<VulkanPresenter::Layer> layers;
     bool failed = false;

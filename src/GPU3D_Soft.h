@@ -39,6 +39,9 @@ public:
     [[nodiscard]] bool IsThreaded() const noexcept { return Threaded; }
 
     void RenderFrame() override;
+    // Synchronous retry of an already latched scene. The caller must have
+    // prepared the flat texture/palette snapshot and disabled threading.
+    void RenderLatchedFrame();
     void FinishRendering() override;
     void RestartFrame() override;
 

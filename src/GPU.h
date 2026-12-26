@@ -78,7 +78,16 @@ public:
     // Returns the latest completed software frame, or clears the view if unavailable.
     bool GetSoftwareFrame(SoftwareFrame& frame) const noexcept;
 
-    using FrameReadyCallback = void (*)(void*, const SoftwareFrame&);
+    // The drawing pair is available to present during the callback. Otherwise
+    // the presentation ID refers to the completed pair, or is zero before a swap.
+    bool IsPublishingDrawingFrame() const noexcept;
+    u64 GetPresentationFrameId() const noexcept;
+
+    // Resolve the current drawing pair for CPU reads during the callback.
+    // Clears the view when unavailable. The renderer may wait for completion.
+    bool GetDrawingSoftwareFrame(SoftwareFrame& frame) const noexcept;
+
+    using FrameReadyCallback = void (*)(void*, u64 frameID);
     // Register before RunFrame and clear on its return. The callback runs at
     // most once, on the emulation thread, and must not reenter emulation.
     void SetFrameReadyCallback(FrameReadyCallback callback, void* userdata) noexcept;
@@ -819,9 +828,6 @@ private:
     u16 VMatch[2] {};
 
     std::unique_ptr<Renderer> Rend = nullptr;
-    u64 FrameVersion = 0;
-    u64 CompletedFrameVersion = 0;
-    u64 DrawingFrameVersion = 0;
     FrameReadyCallback FrameReady = nullptr;
     void* FrameReadyData = nullptr;
     detail::SoftwareFrameProgress FrameProgress;
@@ -890,8 +896,9 @@ protected:
     friend class melonDS::GPU;
 
     virtual bool GetSoftwareFrame(SoftwareFrame&) const noexcept { return false; }
-    // Queried after VBlank with all visible rows drawn. A renderer returning
-    // true must have both planes CPU-readable and leave them intact until swap.
+    // The pair is ready to borrow for presentation without forcing a CPU read.
+    virtual bool IsDrawingFrameReady() const noexcept { return false; }
+    // Materialize the same pair as CPU-readable planes until the callback returns.
     virtual bool GetDrawingSoftwareFrame(SoftwareFrame&) const noexcept { return false; }
 
     melonDS::GPU& GPU;
