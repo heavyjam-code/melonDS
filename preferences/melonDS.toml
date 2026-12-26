@@ -5,14 +5,22 @@ MuteFastForward = true
 
 [Screen]
 UseGL = true
+UseVulkan = true
+Vulkan2D = true
+Vulkan3D = true
+VulkanEarlyPresent = true
+VulkanFramePacing = true
 VSync = false
 
 [3D]
-Renderer = 1
+Renderer = 0
 
 [3D.GL]
 ScaleFactor = 8
 BetterPolygons = true
+
+[3D.Vulkan]
+ScaleFactor = 8
 
 [Instance0]
 JoystickID = 0
