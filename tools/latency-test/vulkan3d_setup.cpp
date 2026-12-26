@@ -100,6 +100,20 @@ static void CheckSpans()
     RenderPolygon rp {};
     CHECK(!builder.Add(polygon, 0, rp));
 
+    // At 2x every polygon has twice as many interpolation rows. Edge
+    // coordinates use the same DS rounding at the larger raster size.
+    indices.resize(2 * MaxIndices);
+    builder = {spans.data(), indices.data(), 2};
+    for (u32 i = 0; i < MaxPolygons; ++i)
+    {
+        CHECK(builder.Add(polygon, i, rp));
+        CHECK(rp.FirstXSpan == i * 2 * Height && rp.YBot == 2 * Height);
+        CHECK(rp.XMin == 0 && rp.XMax == 511);
+        CHECK((indices[builder.NumIndices - 1].SpanRY >> 16) == 383);
+    }
+    CHECK(builder.NumIndices == MaxIndices * 2);
+    CHECK(!builder.Add(polygon, 0, rp));
+
     builder = {spans.data(), indices.data()};
     std::swap(polygon.Vertices[1], polygon.Vertices[3]);
     polygon.FacingView = false;

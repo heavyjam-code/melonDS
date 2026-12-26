@@ -28,9 +28,12 @@ namespace melonDS
 class GPU3D;
 class Renderer3D;
 
-// Returns a fully initialized native-resolution compute renderer, or nullptr.
+// Returns a fully initialized compute renderer with native output, or nullptr.
 // The caller serializes submissions with all other users of the presenter's queue.
 std::unique_ptr<Renderer3D> CreateVulkan3D(GPU3D& gpu, const VulkanDeviceView& view);
+// Explicit scale for tests. Only 2 opts in to supersampling. If unavailable,
+// the factory retries at native resolution before falling back to software.
+std::unique_ptr<Renderer3D> CreateVulkan3D(GPU3D& gpu, const VulkanDeviceView& view, std::uint32_t scale);
 
 // Check after RenderFrame, FinishRendering and GetLine. A failed renderer must
 // be replaced before its output is used, even if the next scene is identical.
@@ -40,8 +43,7 @@ bool Vulkan3DHasFailed(const Renderer3D& renderer) noexcept;
 struct Vulkan3DStats
 {
     std::uint64_t submitted {}, reused {}, textureHits {}, textureUploads {};
+    std::uint32_t scale = 1;
 };
 bool GetVulkan3DStats(const Renderer3D& renderer, Vulkan3DStats& stats) noexcept;
-
-
 }

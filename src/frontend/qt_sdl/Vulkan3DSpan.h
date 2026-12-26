@@ -25,7 +25,7 @@
 
 namespace melonDS::Vulkan3DSpan
 {
-// std430 layouts and native-coordinate slope arithmetic from GPU3D_Compute.
+// std430 layouts and slope arithmetic from GPU3D_Compute.
 // Keep the DS reciprocal and coverage rounding, even on the CPU setup path.
 constexpr u32 Width = 256, Height = 192;
 constexpr u32 MaxPolygons = 2048;
@@ -143,9 +143,9 @@ inline void SetupAttrs(SpanSetupY* span, const Polygon* poly, int from, int to)
     span->TexcoordV1 = poly->Vertices[to]->TexCoords[1];
 }
 
-inline void SetupYSpanDummy(RenderPolygon* rp, SpanSetupY* span, const Polygon* poly, int vertex, int side)
+inline void SetupYSpanDummy(RenderPolygon* rp, SpanSetupY* span, const Polygon* poly, int vertex, int side, s32 scale)
 {
-    s32 x0 = poly->Vertices[vertex]->FinalPosition[0];
+    s32 x0 = poly->Vertices[vertex]->FinalPosition[0] * scale;
     if (side)
     {
         span->DxInitial = -0x40000;
@@ -159,7 +159,7 @@ inline void SetupYSpanDummy(RenderPolygon* rp, SpanSetupY* span, const Polygon* 
     span->X0 = span->X1 = x0;
     span->XMin = x0;
     span->XMax = x0;
-    span->Y0 = span->Y1 = poly->Vertices[vertex]->FinalPosition[1];
+    span->Y0 = span->Y1 = poly->Vertices[vertex]->FinalPosition[1] * scale;
 
     if (span->XMin < rp->XMin)
     {
@@ -185,12 +185,12 @@ inline void SetupYSpanDummy(RenderPolygon* rp, SpanSetupY* span, const Polygon* 
     SetupAttrs(span, poly, vertex, vertex);
 }
 
-inline void SetupYSpan(RenderPolygon* rp, SpanSetupY* span, const Polygon* poly, int from, int to, int side)
+inline void SetupYSpan(RenderPolygon* rp, SpanSetupY* span, const Polygon* poly, int from, int to, int side, s32 scale)
 {
-    span->X0 = poly->Vertices[from]->FinalPosition[0];
-    span->X1 = poly->Vertices[to]->FinalPosition[0];
-    span->Y0 = poly->Vertices[from]->FinalPosition[1];
-    span->Y1 = poly->Vertices[to]->FinalPosition[1];
+    span->X0 = poly->Vertices[from]->FinalPosition[0] * scale;
+    span->X1 = poly->Vertices[to]->FinalPosition[0] * scale;
+    span->Y0 = poly->Vertices[from]->FinalPosition[1] * scale;
+    span->Y1 = poly->Vertices[to]->FinalPosition[1] * scale;
 
     SetupAttrs(span, poly, from, to);
 
@@ -334,20 +334,22 @@ struct Builder
 {
     SpanSetupY* Spans;
     SetupIndices* Indices;
+    s32 Scale = 1;
     u32 NumSpans = 0;
     u32 NumIndices = 0;
 
     bool Add(const Polygon& poly, u32 index, RenderPolygon& rp)
     {
         const u32 n = poly.NumVertices;
-        if (n < 2 || n > 10 || poly.VTop >= n || poly.VBottom >= n || index >= MaxPolygons)
+        if ((Scale != 1 && Scale != 2) || n < 2 || n > 10 || poly.VTop >= n ||
+            poly.VBottom >= n || index >= MaxPolygons)
             return false;
 
         rp.FirstXSpan = NumIndices;
         rp.Attr = poly.Attr;
-        rp.XMin = Width;
+        rp.XMin = Width * Scale;
         rp.XMax = 0;
-        rp.YTop = Height;
+        rp.YTop = Height * Scale;
         rp.YBot = 0;
         for (u32 i = 0; i < n; ++i)
         {
@@ -356,8 +358,8 @@ struct Builder
             const auto* pos = poly.Vertices[i]->FinalPosition;
             if (u32(pos[0]) > 511 || u32(pos[1]) > Height)
                 return false;
-            rp.YTop = std::min(rp.YTop, pos[1]);
-            rp.YBot = std::max(rp.YBot, pos[1]);
+            rp.YTop = std::min(rp.YTop, pos[1] * Scale);
+            rp.YBot = std::max(rp.YBot, pos[1] * Scale);
         }
 
         u32 span[2] {};
@@ -365,7 +367,7 @@ struct Builder
             Indices[NumIndices++] = {index | (span[0] << 16), span[1] | (y << 16)};
         };
         const u32 lines = std::max(1, rp.YBot - rp.YTop);
-        if (NumIndices + lines > MaxIndices || NumSpans + n + 2 > MaxYSpans)
+        if (NumIndices + lines > MaxIndices * Scale || NumSpans + n + 2 > MaxYSpans)
             return false;
 
         if (rp.YTop == rp.YBot)
@@ -381,8 +383,8 @@ struct Builder
             }
             span[0] = NumSpans++;
             span[1] = NumSpans++;
-            SetupYSpanDummy(&rp, &Spans[span[0]], &poly, left, 0);
-            SetupYSpanDummy(&rp, &Spans[span[1]], &poly, right, 1);
+            SetupYSpanDummy(&rp, &Spans[span[0]], &poly, left, 0, Scale);
+            SetupYSpanDummy(&rp, &Spans[span[1]], &poly, right, 1, Scale);
             emit(rp.YTop);
             return true;
         }
@@ -396,7 +398,7 @@ struct Builder
         };
         const auto setup = [&](int side) {
             span[side] = NumSpans++;
-            SetupYSpan(&rp, &Spans[span[side]], &poly, current[side], next[side], side);
+            SetupYSpan(&rp, &Spans[span[side]], &poly, current[side], next[side], side, Scale);
         };
         for (int side = 0; side < 2; ++side)
         {
@@ -408,7 +410,7 @@ struct Builder
             for (int side = 0; side < 2; ++side)
             {
                 const u32 previous = current[side];
-                while (current[side] != poly.VBottom && y >= poly.Vertices[next[side]]->FinalPosition[1])
+                while (current[side] != poly.VBottom && y >= poly.Vertices[next[side]]->FinalPosition[1] * Scale)
                 {
                     current[side] = next[side];
                     next[side] = advance(current[side], side);

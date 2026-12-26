@@ -926,7 +926,8 @@ layout (local_size_x = ClearCoarseBinMaskLocalSize) in;
 void main()
 {
 #ifdef VULKAN
-    if (gl_GlobalInvocationID.x >= uint(TilesPerLine * TileLines))
+    uint coarseIdx = uint(BinningCoarseMaskStart) + gl_GlobalInvocationID.x * uint(CoarseBinStride);
+    if (gl_GlobalInvocationID.x >= uint(TilesPerLine * TileLines) || coarseIdx + 1U >= BinningMaskAndOffset.length())
         return;
 #endif
     BinningMaskAndOffset[BinningCoarseMaskStart + gl_GlobalInvocationID.x*CoarseBinStride+0] = 0;
@@ -1083,6 +1084,11 @@ void main()
 
     int linearTile = fineTile.x + fineTile.y * TilesPerLine + coarseTile.x * CoarseTileCountX + coarseTile.y * TilesPerLine * CoarseTileCountY;
 
+#ifdef VULKAN
+    if (uint(BinningWorkOffsetsStart + linearTile * BinStride + groupIdx) >= BinningMaskAndOffset.length())
+        return;
+#endif
+
     BinningMaskAndOffset[BinningMaskStart + linearTile * BinStride + groupIdx] = binnedMask;
     int coarseMaskIdx = linearTile * CoarseBinStride + (groupIdx >> 5);
     if (binnedMask != 0U)
@@ -1106,7 +1112,7 @@ void main()
 
 #ifdef VULKAN
             uint workSlot = workOffset + uint(idx);
-            if (workSlot < uint(MaxWorkTiles))
+            if (workSlot < uint(MaxWorkTiles) && WorkDescsUnsortedStart + workSlot < WorkDescs.length())
             {
                 if (variantIdx >= 0 && variantIdx < MaxVariants)
                 {
@@ -1174,7 +1180,7 @@ void main()
 {
 #ifdef VULKAN
     uint totalWork = min(VariantWorkCount[0].w, uint(MaxWorkTiles));
-    if (gl_GlobalInvocationID.x < totalWork)
+    if (gl_GlobalInvocationID.x < totalWork && WorkDescsUnsortedStart + gl_GlobalInvocationID.x < WorkDescs.length())
     {
         uvec2 workDesc = WorkDescs[WorkDescsUnsortedStart + gl_GlobalInvocationID.x];
         uint inVariantOffset = bitfieldExtract(workDesc.y, 11, 21);
@@ -1187,7 +1193,7 @@ void main()
             return;
 
         uint sortedIndex = SortedWorkOffset[variantIdx] + inVariantOffset;
-        if (sortedIndex < uint(MaxWorkTiles))
+        if (sortedIndex < uint(MaxWorkTiles) && WorkDescsSortedStart + sortedIndex < WorkDescs.length())
         {
             WorkDescs[WorkDescsSortedStart + sortedIndex] = uvec2(workDesc.x, bitfieldInsert(workDesc.y, gl_GlobalInvocationID.x, 11, 21));
         }
@@ -1248,7 +1254,7 @@ void main()
     if (CurVariant >= uint(MaxVariants) || gl_WorkGroupID.z >= uint(MaxWorkTiles))
         return;
     uint sortedSlot = SortedWorkOffset[CurVariant] + gl_WorkGroupID.z;
-    if (sortedSlot >= uint(MaxWorkTiles))
+    if (sortedSlot >= uint(MaxWorkTiles) || WorkDescsSortedStart + sortedSlot >= WorkDescs.length())
         return;
     uvec2 workDesc = WorkDescs[WorkDescsSortedStart + sortedSlot];
     uint polygonIdx = bitfieldExtract(workDesc.y, 0, 11);
@@ -1258,6 +1264,12 @@ void main()
     Polygon polygon = Polygons[polygonIdx];
     ivec2 position = ivec2(bitfieldExtract(workDesc.x, 0, 16), bitfieldExtract(workDesc.x, 16, 16)) + ivec2(gl_LocalInvocationID.xy);
     int tileOffset = int(workIdx) * TileSize * TileSize + TileSize * int(gl_LocalInvocationID.y) + int(gl_LocalInvocationID.x);
+    if (uint(tileOffset) >= ColorTiles.length() || uint(tileOffset) >= DepthTiles.length()
+#ifndef ShadowMask
+        || uint(tileOffset) >= AttrTiles.length()
+#endif
+        )
+        return;
 #else
     uvec2 workDesc = WorkDescs[WorkDescsSortedStart + SortedWorkOffset[CurVariant] + gl_WorkGroupID.z];
     Polygon polygon = Polygons[bitfieldExtract(workDesc.y, 0, 11)];
@@ -1542,6 +1554,10 @@ void ProcessCoarseMask(int linearTile, uint coarseMask, uint coarseOffset,
 
         uint tileOffset = linearTile * BinStride + coarseBit + coarseOffset;
 
+#ifdef VULKAN
+        if (uint(BinningWorkOffsetsStart) + tileOffset >= BinningMaskAndOffset.length())
+            continue;
+#endif
         uint fineMask = BinningMaskAndOffset[BinningMaskStart + tileOffset];
         uint workIdx = BinningMaskAndOffset[BinningWorkOffsetsStart + tileOffset];
 
@@ -1555,6 +1571,10 @@ void ProcessCoarseMask(int linearTile, uint coarseMask, uint coarseOffset,
                 break;
 #endif
             uint pixelindex = tileInnerOffset + workIdx * TileSize * TileSize;
+#ifdef VULKAN
+            if (pixelindex >= ColorTiles.length() || pixelindex >= DepthTiles.length() || pixelindex >= AttrTiles.length())
+                break;
+#endif
             uint tileColor = ColorTiles[pixelindex];
             workIdx++;
 
@@ -1724,6 +1744,11 @@ void main()
 #endif
     int linearTile = int(gl_WorkGroupID.x + (gl_WorkGroupID.y * TilesPerLine));
 
+#ifdef VULKAN
+    if (uint(BinningCoarseMaskStart + linearTile * CoarseBinStride + 1) >= BinningMaskAndOffset.length())
+        return;
+#endif
+
     uint coarseMaskLo = BinningMaskAndOffset[BinningCoarseMaskStart + linearTile*CoarseBinStride + 0];
     uint coarseMaskHi = BinningMaskAndOffset[BinningCoarseMaskStart + linearTile*CoarseBinStride + 1];
 
@@ -1751,6 +1776,10 @@ void main()
     ProcessCoarseMask(linearTile, coarseMaskHi, BinStride/2, color, depth, attr, stencil, prevIsShadowMask);
 
     int resultOffset = int(gl_GlobalInvocationID.x) + int(gl_GlobalInvocationID.y) * ScreenWidth;
+#ifdef VULKAN
+    if (ResultAttrStart + uint(resultOffset) + uint(FramebufferStride) >= ResultValue.length())
+        return;
+#endif
     ResultValue[ResultColorStart+resultOffset] = color.x;
     ResultValue[ResultColorStart+resultOffset+FramebufferStride] = color.y;
     ResultValue[ResultDepthStart+resultOffset] = depth.x;
@@ -1823,12 +1852,187 @@ uint BlendFog(uint color, uint depth)
         : (finalColorRB | (finalColorGA << 8));
 }
 
+#ifdef VULKAN
+uint EvaluateFinalSample(int srcX, int srcY)
+{
+    int resultOffset = srcX + srcY * ScreenWidth;
+
+    uvec2 color = uvec2(ResultValue[resultOffset+ResultColorStart], ResultValue[resultOffset+FramebufferStride+ResultColorStart]);
+    uvec2 depth = uvec2(ResultValue[resultOffset+ResultDepthStart], ResultValue[resultOffset+FramebufferStride+ResultDepthStart]);
+    uvec2 attr = uvec2(ResultValue[resultOffset+ResultAttrStart], ResultValue[resultOffset+FramebufferStride+ResultAttrStart]);
+
+#ifdef EdgeMarking
+    if ((attr.x & 0xFU) != 0U)
+    {
+        uvec4 otherAttr = uvec4(ClearAttr);
+        uvec4 otherDepth = uvec4(ClearDepth);
+
+        if (srcX > 0)
+        {
+            otherAttr.x = ResultValue[resultOffset-1+ResultAttrStart];
+            otherDepth.x = ResultValue[resultOffset-1+ResultDepthStart];
+        }
+        if (srcX < ScreenWidth-1)
+        {
+            otherAttr.y = ResultValue[resultOffset+1+ResultAttrStart];
+            otherDepth.y = ResultValue[resultOffset+1+ResultDepthStart];
+        }
+        if (srcY > 0)
+        {
+            otherAttr.z = ResultValue[resultOffset-ScreenWidth+ResultAttrStart];
+            otherDepth.z = ResultValue[resultOffset-ScreenWidth+ResultDepthStart];
+        }
+        if (srcY < ScreenHeight-1)
+        {
+            otherAttr.w = ResultValue[resultOffset+ScreenWidth+ResultAttrStart];
+            otherDepth.w = ResultValue[resultOffset+ScreenWidth+ResultDepthStart];
+        }
+
+        uint polyId = bitfieldExtract(attr.x, 24, 6);
+        uvec4 otherPolyId = bitfieldExtract(otherAttr, 24, 6);
+
+        bvec4 polyIdMismatch = notEqual(uvec4(polyId), otherPolyId);
+        bvec4 nearer = lessThan(uvec4(depth.x), otherDepth);
+
+        if ((polyIdMismatch.x && nearer.x)
+            || (polyIdMismatch.y && nearer.y)
+            || (polyIdMismatch.z && nearer.z)
+            || (polyIdMismatch.w && nearer.w))
+        {
+            color.x = ToonTable[polyId >> 3].b | (color.x & 0xFF000000U);
+            attr.x = (attr.x & 0xFFFFE0FFU) | 0x00001000U;
+        }
+    }
+#endif
+
+#ifdef Fog
+    if ((attr.x & (1U<<15)) != 0U)
+    {
+        color.x = BlendFog(color.x, depth.x);
+    }
+
+    if ((attr.x & 0xFU) != 0U && (attr.y & (1U<<15)) != 0U)
+    {
+        color.y = BlendFog(color.y, depth.y);
+    }
+#endif
+
+#ifdef AntiAliasing
+    // resolve anti-aliasing
+    if ((attr.x & 0xFU) != 0U)
+    {
+        uint coverage = (attr.x >> 8) & 0x1FU;
+
+        if (coverage == 0x1FU)
+        {
+        }
+        else if (coverage != 0U)
+        {
+            uint topRB = color.x & 0x3F003FU;
+            uint topG = color.x & 0x003F00U;
+            uint topA = bitfieldExtract(color.x, 24, 5);
+
+            uint botRB = color.y & 0x3F003FU;
+            uint botG = color.y & 0x003F00U;
+            uint botA = bitfieldExtract(color.y, 24, 5);
+
+            coverage++;
+
+            if (botA > 0U)
+            {
+                topRB = ((topRB * coverage) + (botRB * (32U-coverage))) >> 5;
+                topG = ((topG * coverage) + (botG * (32U-coverage))) >> 5;
+
+                topRB &= 0x3F003FU;
+                topG &= 0x003F00U;
+            }
+
+            topA = ((topA * coverage) + (botA * (32U-coverage))) >> 5;
+
+            color.x = topRB | topG | (topA << 24);
+        }
+        else
+        {
+            color.x = color.y;
+        }
+    }
+#endif
+
+    return color.x & 0x1F3F3F3FU;
+}
+
 void main()
 {
-#ifdef VULKAN
-    if (gl_GlobalInvocationID.x >= uint(ScreenWidth) || gl_GlobalInvocationID.y >= uint(ScreenHeight))
+    uint dstX = gl_GlobalInvocationID.x;
+    uint dstY = gl_GlobalInvocationID.y;
+    if (dstX >= 256U || dstY >= 192U)
         return;
-#endif
+
+    uint dstOffset = dstX + dstY * 256U;
+    if (dstOffset >= FinalFB.length() || ResultAttrStart + uint(FramebufferStride) * 2U > ResultValue.length())
+        return;
+
+    if (Scale == 1U)
+    {
+        FinalFB[dstOffset] = EvaluateFinalSample(int(dstX), int(dstY));
+        return;
+    }
+
+    // 2x2 supersample resolve (512x384 -> 256x192 native packed R6G6B6A5)
+    int baseX = int(dstX << 1);
+    int baseY = int(dstY << 1);
+    uint samples[4] = uint[4](
+        EvaluateFinalSample(baseX + 0, baseY + 0),
+        EvaluateFinalSample(baseX + 1, baseY + 0),
+        EvaluateFinalSample(baseX + 0, baseY + 1),
+        EvaluateFinalSample(baseX + 1, baseY + 1)
+    );
+
+    uint sumA = 0U;
+    uint sumR = 0U;
+    uint sumG = 0U;
+    uint sumB = 0U;
+    uint rawR = 0U;
+    uint rawG = 0U;
+    uint rawB = 0U;
+
+    for (int i = 0; i < 4; ++i)
+    {
+        uint c = samples[i];
+        uint r = c & 0x3FU;
+        uint g = (c >> 8) & 0x3FU;
+        uint b = (c >> 16) & 0x3FU;
+        uint a = (c >> 24) & 0x1FU;
+        rawR += r;
+        rawG += g;
+        rawB += b;
+        sumR += r * a;
+        sumG += g * a;
+        sumB += b * a;
+        sumA += a;
+    }
+
+    uint outR, outG, outB;
+    uint outA = (sumA + 2U) >> 2;
+    if (sumA != 0U)
+    {
+        uint halfA = sumA >> 1;
+        outR = (sumR + halfA) / sumA;
+        outG = (sumG + halfA) / sumA;
+        outB = (sumB + halfA) / sumA;
+    }
+    else
+    {
+        outR = (rawR + 2U) >> 2;
+        outG = (rawG + 2U) >> 2;
+        outB = (rawB + 2U) >> 2;
+    }
+
+    FinalFB[dstOffset] = (outR & 0x3FU) | ((outG & 0x3FU) << 8) | ((outB & 0x3FU) << 16) | ((outA & 0x1FU) << 24);
+}
+#else
+void main()
+{
     int srcX = int(gl_GlobalInvocationID.x);
     int resultOffset = int(srcX) + int(gl_GlobalInvocationID.y) * ScreenWidth;
 
@@ -1894,20 +2098,10 @@ void main()
 
 #ifdef AntiAliasing
     // resolve anti-aliasing
-#ifdef VULKAN
-    if ((attr.x & 0xFU) != 0U)
-#else
     if ((attr.x & 0x3U) != 0)
-#endif
     {
         uint coverage = (attr.x >> 8) & 0x1FU;
 
-#ifdef VULKAN
-        if (coverage == 0x1FU)
-        {
-        }
-        else
-#endif
         if (coverage != 0)
         {
             uint topRB = color.x & 0x3F003FU;
@@ -1948,15 +2142,11 @@ void main()
     //if ((gl_GlobalInvocationID.y % 8) == 7 || (gl_GlobalInvocationID.y % 8) == 7)
     //    color.x = 0x1F00001FU | 0x40000000U;
 
-#ifdef VULKAN
-    if (uint(resultOffset) < FinalFB.length())
-        FinalFB[resultOffset] = color.x & 0x1F3F3F3FU;
-#else
     vec4 result = vec4(color.x & 0x3FU, bitfieldExtract(color.x, 8, 8), bitfieldExtract(color.x, 16, 8), bitfieldExtract(color.x, 24, 8));
     result /= vec4(63.0, 63.0, 63.0, 31.0);
     imageStore(FinalFB, ivec2(gl_GlobalInvocationID.xy), result);
-#endif
 }
+#endif
 
 )";
 

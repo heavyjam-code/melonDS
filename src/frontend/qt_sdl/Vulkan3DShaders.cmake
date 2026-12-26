@@ -31,7 +31,9 @@ set(_VK3D_GEN_SCRIPT "${_VK3D_HELPER_DIR}/GenerateVulkan3DShader.cmake")
 set(_VK3D_EMBED_SCRIPT "${_VK3D_HELPER_DIR}/EmbedVulkan3DShaders.cmake")
 set(_VK3D_LIST_FILE "${CMAKE_CURRENT_LIST_FILE}")
 
-# Native 256x192 parameters matching ComputeRenderer3D::SetRenderSettings(1, ...).
+# Base 1x (256x192) parameters; specialization constant id 0 (uint ScaleFactor,
+# valid 1 or 2, default 1) scales ScreenWidth/ScreenHeight by Scale and
+# MaxWorkTiles by Scale^2 while keeping TileSize=8 and CoarseTileCountY=4 fixed.
 set(_VK3D_SCREEN_WIDTH 256)
 set(_VK3D_SCREEN_HEIGHT 192)
 set(_VK3D_TILE_SIZE 8)

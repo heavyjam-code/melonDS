@@ -109,9 +109,11 @@ foreach (DEF ${DEFINE_LIST})
 endforeach()
 
 string(APPEND GLSL_OUTPUT
-    "#define ScreenWidth ${SCREEN_WIDTH}\n"
-    "#define ScreenHeight ${SCREEN_HEIGHT}\n"
-    "#define MaxWorkTiles ${MAX_WORK_TILES}\n"
+    "layout (constant_id = 0) const uint ScaleFactor = 1U;\n"
+    "const uint Scale = (ScaleFactor == 2U) ? 2U : 1U;\n"
+    "const int ScreenWidth = int(${SCREEN_WIDTH}U * Scale);\n"
+    "const int ScreenHeight = int(${SCREEN_HEIGHT}U * Scale);\n"
+    "const int MaxWorkTiles = int(${MAX_WORK_TILES}U * Scale * Scale);\n"
     "#define TileSize ${TILE_SIZE}\n"
     "const int CoarseTileCountY = ${COARSE_TILE_COUNT_Y};\n"
     "#define CoarseTileArea ${COARSE_TILE_AREA}\n"
