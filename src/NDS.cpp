@@ -27,6 +27,7 @@
 #include "DMA.h"
 #include "FIFO.h"
 #include "GPU.h"
+#include "LatencyTrace.h"
 #include "SPU.h"
 #include "SPI.h"
 #include "RTC.h"
@@ -2827,8 +2828,14 @@ u8 NDS::ARM9IORead8(u32 addr)
     case 0x0400106C:
     case 0x0400106D: return GPU.Read8(addr);
 
-    case 0x04000130: LagFrameFlag = false; return KeyInput & 0xFF;
-    case 0x04000131: LagFrameFlag = false; return (KeyInput >> 8) & 0xFF;
+    case 0x04000130:
+        LatencyTrace::MarkKeypadRead(addr);
+        LagFrameFlag = false;
+        return KeyInput & 0xFF;
+    case 0x04000131:
+        LatencyTrace::MarkKeypadRead(addr);
+        LagFrameFlag = false;
+        return (KeyInput >> 8) & 0xFF;
     case 0x04000132: return KeyCnt[0] & 0xFF;
     case 0x04000133: return KeyCnt[0] >> 8;
 
@@ -2940,7 +2947,10 @@ u16 NDS::ARM9IORead16(u32 addr)
     case 0x0400010C: return TimerGetCounter(3);
     case 0x0400010E: return Timers[3].Cnt;
 
-    case 0x04000130: LagFrameFlag = false; return KeyInput & 0xFFFF;
+    case 0x04000130:
+        LatencyTrace::MarkKeypadRead(addr);
+        LagFrameFlag = false;
+        return KeyInput & 0xFFFF;
     case 0x04000132: return KeyCnt[0];
 
     case 0x04000180: return IPCSync9;
@@ -3062,7 +3072,10 @@ u32 NDS::ARM9IORead32(u32 addr)
     case 0x04000108: return TimerGetCounter(2) | (Timers[2].Cnt << 16);
     case 0x0400010C: return TimerGetCounter(3) | (Timers[3].Cnt << 16);
 
-    case 0x04000130: LagFrameFlag = false; return (KeyInput & 0xFFFF) | (KeyCnt[0] << 16);
+    case 0x04000130:
+        LatencyTrace::MarkKeypadRead(addr);
+        LagFrameFlag = false;
+        return (KeyInput & 0xFFFF) | (KeyCnt[0] << 16);
 
     case 0x04000180: return IPCSync9;
     case 0x04000184: return NDS::ARM9IORead16(addr);
@@ -3645,14 +3658,14 @@ u8 NDS::ARM7IORead8(u32 addr)
     case 0x04000006: return GPU.VCount & 0xFF;
     case 0x04000007: return GPU.VCount >> 8;
 
-    case 0x04000130: return KeyInput & 0xFF;
-    case 0x04000131: return (KeyInput >> 8) & 0xFF;
+    case 0x04000130: LatencyTrace::MarkKeypadRead(addr); return KeyInput & 0xFF;
+    case 0x04000131: LatencyTrace::MarkKeypadRead(addr); return (KeyInput >> 8) & 0xFF;
     case 0x04000132: return KeyCnt[1] & 0xFF;
     case 0x04000133: return KeyCnt[1] >> 8;
     case 0x04000134: return RCnt & 0xFF;
     case 0x04000135: return RCnt >> 8;
-    case 0x04000136: return (KeyInput >> 16) & 0xFF;
-    case 0x04000137: return KeyInput >> 24;
+    case 0x04000136: LatencyTrace::MarkKeypadRead(addr); return (KeyInput >> 16) & 0xFF;
+    case 0x04000137: LatencyTrace::MarkKeypadRead(addr); return KeyInput >> 24;
 
     case 0x04000138: return RTC.Read() & 0xFF;
 
@@ -3713,10 +3726,10 @@ u16 NDS::ARM7IORead16(u32 addr)
     case 0x0400010C: return TimerGetCounter(7);
     case 0x0400010E: return Timers[7].Cnt;
 
-    case 0x04000130: return KeyInput & 0xFFFF;
+    case 0x04000130: LatencyTrace::MarkKeypadRead(addr); return KeyInput & 0xFFFF;
     case 0x04000132: return KeyCnt[1];
     case 0x04000134: return RCnt;
-    case 0x04000136: return KeyInput >> 16;
+    case 0x04000136: LatencyTrace::MarkKeypadRead(addr); return KeyInput >> 16;
 
     case 0x04000138: return RTC.Read();
 
@@ -3787,8 +3800,8 @@ u32 NDS::ARM7IORead32(u32 addr)
     case 0x04000108: return TimerGetCounter(6) | (Timers[6].Cnt << 16);
     case 0x0400010C: return TimerGetCounter(7) | (Timers[7].Cnt << 16);
 
-    case 0x04000130: return (KeyInput & 0xFFFF) | (KeyCnt[1] << 16);
-    case 0x04000134: return RCnt | (KeyInput & 0xFFFF0000);
+    case 0x04000130: LatencyTrace::MarkKeypadRead(addr); return (KeyInput & 0xFFFF) | (KeyCnt[1] << 16);
+    case 0x04000134: LatencyTrace::MarkKeypadRead(addr); return RCnt | (KeyInput & 0xFFFF0000);
     case 0x04000138: return RTC.Read();
 
     case 0x04000180: return IPCSync7;

@@ -40,6 +40,7 @@
 #include "NDSCart.h"
 #include "GBACart.h"
 #include "GPU.h"
+#include "LatencyTrace.h"
 #include "SPU.h"
 #include "Wifi.h"
 #include "Platform.h"
@@ -105,6 +106,8 @@ void EmuThread::detachWindow(MainWindow* window)
 
 void EmuThread::run()
 {
+    LatencyTrace::BindInstance(emuInstance->instanceID);
+
     Config::Table& globalCfg = emuInstance->getGlobalConfig();
     u32 mainScreenPos[3];
 
@@ -154,6 +157,9 @@ void EmuThread::run()
     {
         if (emuInstance->instanceID == 0)
             MPInterface::Get().Process();
+
+        if (LatencyTrace::Enabled() && (emuStatus == emuStatus_Running || emuStatus == emuStatus_FrameStep))
+            LatencyTrace::BeginFrame();
 
         emuInstance->inputProcess();
 
@@ -247,12 +253,23 @@ void EmuThread::run()
 
                 updateRenderer();
 
+                switch (videoRenderer)
+                {
+                case renderer3D_Software:      LatencyTrace::Mark("video.renderer.software"); break;
+#ifdef OGLRENDERER_ENABLED
+                case renderer3D_OpenGL:        LatencyTrace::Mark("video.renderer.opengl"); break;
+                case renderer3D_OpenGLCompute: LatencyTrace::Mark("video.renderer.opengl_compute"); break;
+#endif
+                }
+
                 videoSettingsDirty = false;
                 emuInstance->renderLock.unlock();
             }
 
             // process input and hotkeys
-            emuInstance->nds->SetKeyMask(emuInstance->inputMask);
+            const u32 inputMask = emuInstance->inputMask;
+            LatencyTrace::Mark("input.apply", inputMask);
+            emuInstance->nds->SetKeyMask(inputMask);
 
             if (emuInstance->isTouching)
                 emuInstance->nds->TouchScreen(emuInstance->touchX, emuInstance->touchY);
@@ -303,12 +320,16 @@ void EmuThread::run()
             u32 nlines;
             if (emuInstance->nds->GPU.GetRenderer().NeedsShaderCompile())
             {
+                LatencyTrace::Mark("video.shader_compile.begin");
                 compileShaders();
+                LatencyTrace::Mark("video.shader_compile.end");
                 nlines = 1;
             }
             else
             {
+                LatencyTrace::Mark("guest.frame.begin");
                 nlines = emuInstance->nds->RunFrame();
+                LatencyTrace::Mark("guest.frame.end", nlines);
             }
 
             if (emuInstance->ndsSave)
@@ -377,7 +398,11 @@ void EmuThread::run()
             }
 
             if (emuInstance->doAudioSync && !(fastforward || slowmo))
+            {
+                LatencyTrace::Mark("audio.sync.begin");
                 emuInstance->audioSync();
+                LatencyTrace::Mark("audio.sync.end");
+            }
 
             double frametimeStep = nlines / (emuInstance->curFPS * 263.0);
 
@@ -393,12 +418,18 @@ void EmuThread::run()
                 if (frameLimitError > frametimeStep)
                     frameLimitError = frametimeStep;
 
-                if (round(frameLimitError * 1000.0) > 0.0)
+                if (const auto delayMs = round(frameLimitError * 1000.0); delayMs > 0.0)
                 {
-                    SDL_Delay(round(frameLimitError * 1000.0));
+                    LatencyTrace::Mark("limiter.sleep.begin", static_cast<std::int64_t>(delayMs));
+                    SDL_Delay(delayMs);
                     double timeBeforeSleep = curtime;
                     curtime = SDL_GetPerformanceCounter() * perfCountsSec;
                     frameLimitError -= curtime - timeBeforeSleep;
+                    if (LatencyTrace::Enabled())
+                    {
+                        const auto overshootNs = static_cast<std::int64_t>((curtime - timeBeforeSleep) * 1e9 - delayMs * 1e6);
+                        LatencyTrace::Mark("limiter.sleep.end", overshootNs);
+                    }
                 }
 
                 lastTime = curtime;
@@ -424,6 +455,8 @@ void EmuThread::run()
                 snprintf(melontitle, sizeof(melontitle), "[%d/%.0f] melonDS " MELONDS_VERSION, fps, actualfps);
                 changeWindowTitle(melontitle);
             }
+
+            LatencyTrace::EndFrame();
         }
         else
         {

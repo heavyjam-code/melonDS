@@ -19,6 +19,7 @@
 #include <string.h>
 #include "NDS.h"
 #include "GPU.h"
+#include "LatencyTrace.h"
 
 #include "ARMJIT.h"
 
@@ -1162,6 +1163,7 @@ void GPU::StartHBlank(u32 line) noexcept
     }
     else if (VCount == 215)
     {
+        LatencyTrace::Mark("gpu.line215.hblank");
         Rend->Start3DRendering();
     }
     else if (VCount == 262)
@@ -1270,6 +1272,7 @@ void GPU::StartScanline(u32 line) noexcept
     else if (VCount == 192)
     {
         // VBlank
+        LatencyTrace::Mark("gpu.line192.vblank");
 
         SetDispStatIRQ(0, 0);
         SetDispStatIRQ(1, 0);

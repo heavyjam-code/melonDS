@@ -19,6 +19,7 @@
 #include <string.h>
 #include "NDS.h"
 #include "GPU_OpenGL.h"
+#include "LatencyTrace.h"
 
 namespace melonDS
 {
@@ -871,6 +872,7 @@ void GLRenderer::SyncVRAMCapture(u32 bank, u32 start, u32 len, bool complete)
 
     u8* vram = GPU.VRAM[bank];
 
+    LatencyTrace::Mark("gpu.capture.readback.begin");
     glDisable(GL_DITHER);
 
     if (len == 0) // 128x128
@@ -909,6 +911,7 @@ void GLRenderer::SyncVRAMCapture(u32 bank, u32 start, u32 len, bool complete)
             pos &= 3;
         }
     }
+    LatencyTrace::Mark("gpu.capture.readback.end");
 }
 
 

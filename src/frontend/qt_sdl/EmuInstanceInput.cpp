@@ -24,6 +24,7 @@
 #include "SDL_sensor.h"
 #include "main.h"
 #include "Config.h"
+#include "LatencyTrace.h"
 
 using namespace melonDS;
 
@@ -325,6 +326,8 @@ int getEventKeyVal(QKeyEvent* event)
 
 void EmuInstance::onKeyPress(QKeyEvent* event)
 {
+    LatencyTrace::Mark("input.key.press", instanceID, 0);
+
     int keyHK = getEventKeyVal(event);
     int keyKP = keyHK;
     if (event->modifiers() != Qt::KeypadModifier)
@@ -341,6 +344,8 @@ void EmuInstance::onKeyPress(QKeyEvent* event)
 
 void EmuInstance::onKeyRelease(QKeyEvent* event)
 {
+    LatencyTrace::Mark("input.key.release", instanceID, 0);
+
     int keyHK = getEventKeyVal(event);
     int keyKP = keyHK;
     if (event->modifiers() != Qt::KeypadModifier)
@@ -419,6 +424,7 @@ bool EmuInstance::joystickButtonDown(int val)
 
 void EmuInstance::inputProcess()
 {
+    LatencyTrace::Mark("input.poll.begin");
     SDL_LockMutex(joyMutex.get());
     SDL_JoystickUpdate();
 
@@ -458,10 +464,12 @@ void EmuInstance::inputProcess()
     hotkeyRelease = lastHotkeyMask & ~hotkeyMask;
     lastHotkeyMask = hotkeyMask;
     SDL_UnlockMutex(joyMutex.get());
+    LatencyTrace::Mark("input.poll.end", inputMask);
 }
 
 void EmuInstance::touchScreen(int x, int y)
 {
+    LatencyTrace::Mark("input.touch", instanceID, 0);
     touchX = x;
     touchY = y;
     isTouching = true;
@@ -469,5 +477,6 @@ void EmuInstance::touchScreen(int x, int y)
 
 void EmuInstance::releaseScreen()
 {
+    LatencyTrace::Mark("input.touch.release", instanceID, 0);
     isTouching = false;
 }

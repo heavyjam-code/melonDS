@@ -34,6 +34,7 @@
 
 #include "NDS.h"
 #include "GPU.h"
+#include "LatencyTrace.h"
 #include "GPU3D_Soft.h"
 #include "GPU3D_OpenGL.h"
 #include "Platform.h"
@@ -53,10 +54,6 @@ using namespace QNativeInterface;
 #include <qpa/qplatformnativeinterface.h>
 #endif
 #endif
-
-
-const u32 kOSDMargin = 6;
-const int kLogoWidth = 192;
 
 
 ScreenPanel::ScreenPanel(QWidget* parent) : QWidget(parent)
@@ -634,9 +631,8 @@ void ScreenPanel::osdSetEnabled(bool enabled)
 
 void ScreenPanel::osdAddMessage(unsigned int color, const char* text)
 {
+    QMutexLocker lock(&osdMutex);
     if (!osdEnabled) return;
-
-    osdMutex.lock();
 
     OSDItem item;
 
@@ -648,8 +644,6 @@ void ScreenPanel::osdAddMessage(unsigned int color, const char* text)
     item.rainbowstart = -1;
 
     osdItems.push_back(item);
-
-    osdMutex.unlock();
 }
 
 void ScreenPanel::osdUpdate()
@@ -657,7 +651,7 @@ void ScreenPanel::osdUpdate()
     osdMutex.lock();
 
     qint64 tick_now = QDateTime::currentMSecsSinceEpoch();
-    qint64 tick_min = tick_now - 2500;
+    qint64 tick_min = tick_now - kOSDDuration;
 
     for (auto it = osdItems.begin(); it != osdItems.end(); )
     {
@@ -781,23 +775,37 @@ void ScreenPanelNative::setupScreenLayout()
 
 void ScreenPanelNative::drawScreen()
 {
+    if (LatencyTrace::Enabled() && !tracePresenterReported)
+    {
+        LatencyTrace::Mark("video.presenter.native", mainWindow->getWindowID());
+        tracePresenterReported = true;
+    }
+
     auto emuThread = emuInstance->getEmuThread();
+    QMutexLocker lock(&bufferLock);
     if (!emuThread->emuIsActive())
     {
         hasBuffers = false;
+        traceBufferFrame = 0;
         return;
     }
 
     auto nds = emuInstance->getNDS();
     assert(nds != nullptr);
 
-    bufferLock.lock();
     hasBuffers = nds->GPU.GetFramebuffers(&topBuffer, &bottomBuffer);
-    bufferLock.unlock();
+    if (!hasBuffers)
+        traceBufferFrame = 0;
+    else if (const auto frame = LatencyTrace::CurrentFrame())
+    {
+        traceBufferFrame = frame;
+        LatencyTrace::Mark("native.buffer", mainWindow->getWindowID());
+    }
 }
 
 void ScreenPanelNative::paintEvent(QPaintEvent* event)
 {
+    LatencyTrace::FrameId paintedFrame = 0;
     QPainter painter(this);
 
     // fill background
@@ -812,6 +820,10 @@ void ScreenPanelNative::paintEvent(QPaintEvent* event)
         bufferLock.lock();
         if (hasBuffers)
         {
+            paintedFrame = traceBufferFrame;
+            if (paintedFrame)
+                LatencyTrace::Mark("native.paint.begin", emuInstance->getInstanceID(), paintedFrame, mainWindow->getWindowID());
+
             memcpy(screen[0].scanLine(0), topBuffer, 256 * 192 * 4);
             memcpy(screen[1].scanLine(0), bottomBuffer, 256 * 192 * 4);
         }
@@ -861,6 +873,12 @@ void ScreenPanelNative::paintEvent(QPaintEvent* event)
         }
 
         osdMutex.unlock();
+    }
+
+    if (paintedFrame)
+    {
+        if (painter.isActive()) painter.end();
+        LatencyTrace::Mark("native.paint.end", emuInstance->getInstanceID(), paintedFrame, mainWindow->getWindowID());
     }
 }
 
@@ -1106,6 +1124,12 @@ void ScreenPanelGL::drawScreen()
 {
     if (!glContext) return;
 
+    if (LatencyTrace::Enabled() && !tracePresenterReported)
+    {
+        LatencyTrace::Mark("video.presenter.opengl", mainWindow->getWindowID());
+        tracePresenterReported = true;
+    }
+
     auto emuThread = emuInstance->getEmuThread();
 
     glContext->MakeCurrent();
@@ -1261,7 +1285,9 @@ void ScreenPanelGL::drawScreen()
         osdMutex.unlock();
     }
 
+    LatencyTrace::Mark("gl.swap.begin", mainWindow->getWindowID());
     glContext->SwapBuffers();
+    LatencyTrace::Mark("gl.swap.end", mainWindow->getWindowID());
 }
 
 qreal ScreenPanelGL::devicePixelRatioFromScreen() const

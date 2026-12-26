@@ -19,6 +19,7 @@
 #ifndef SCREEN_H
 #define SCREEN_H
 
+#include <cstdint>
 #include <optional>
 #include <deque>
 #include <map>
@@ -77,8 +78,13 @@ private slots:
     void onAutoScreenSizingChanged(int sizing);
 
 protected:
+    static constexpr unsigned int kOSDMargin = 6;
+    static constexpr int kOSDDuration = 2500;
+    static constexpr int kLogoWidth = 192;
+
     MainWindow* mainWindow;
     EmuInstance* emuInstance;
+    bool tracePresenterReported = false;
 
     bool filter;
 
@@ -90,7 +96,7 @@ protected:
     bool integerScaling;
     int screenAspectTop, screenAspectBot;
 
-    int autoScreenSizing;
+    int autoScreenSizing = screenSizing_Even;
 
     ScreenLayout layout;
     float screenMatrix[kMaxScreenTransforms][6];
@@ -175,6 +181,7 @@ private:
     bool hasBuffers;
     void* topBuffer;
     void* bottomBuffer;
+    std::uint64_t traceBufferFrame = 0;
 
     QImage screen[2];
     QTransform screenTrans[kMaxScreenTransforms];
