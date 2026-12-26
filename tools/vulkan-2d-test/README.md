@@ -13,6 +13,7 @@ Configure with the additional test option, then explicitly request the target.
 cmake -S . -B build -DENABLE_VULKAN=ON -DENABLE_VULKAN_2D_TESTS=ON
 cmake --build build --target vulkan-2d-test --parallel 2
 $env:VK_LAYER_VALIDATE_SYNC = "1"
+$env:VK_LAYER_SYNCVAL_SHADER_ACCESSES_HEURISTIC = "1"
 $env:VK_LOADER_LAYERS_DISABLE = "~implicit~"
 & .\build\vulkan-2d-test.exe
 ```
@@ -21,8 +22,9 @@ Multi-configuration generators may place the executable under a configuration
 directory. The harness enables `VK_LAYER_KHRONOS_validation` when installed.
 For a separate layer installation set `VK_ADD_LAYER_PATH` to the directory
 containing its JSON manifest. Check the reported validation status as well as
-the final exit code. Leave `MELONDS_VULKAN_3D_SCALE` unset for the native
-comparisons. The supersampling tests request 2× explicitly.
+the final exit code. The shader-access setting adds checks based on static
+analysis of SPIR-V. Leave `MELONDS_VULKAN_3D_SCALE` unset so the fixtures can
+request their own scale factors.
 
 The tests cover
 
@@ -47,7 +49,16 @@ The tests cover
   changes, and software recovery after submission or wait failures. A write
   made between 3D submission and first use must affect only the next scene.
 - Native depth, blending, texture formats, post-processing and scene reuse,
-  plus 2× resolve, allocation fallback and work-list capacity checks.
+  plus native resolve, allocation fallback and work-list capacity checks.
+- GPU readback of both `R32_UINT` screen layers at 1×, 2×, 4× and 8×. The
+  2048 × 1536 output per LCD keeps fractional triangle coverage through
+  sprite blending and screen routing. Changing just the fractional vertex
+  positions moves the scaled edge. Every raw 3D capture pixel must match
+  the native RGB555 resolve of those samples, with synchronous writes and
+  an intact VRAM tail. The test fails if any scale is silently reduced.
+- An 8× scene with 98,304 tile work items and full-frame readback, plus
+  injected compositor allocation and compute failures to check native
+  initialization retry and software 3D recovery during scaled rendering.
 
 A successful run ends with `PASS, 0 Vulkan validation errors`. The negative
 fixtures intentionally log failed submissions, waits, capacity checks and

@@ -2,16 +2,15 @@
 
 The Windows desktop frontend includes a Vulkan presenter, host timing
 instrumentation, and opt-in scheduling, 2D and compute 3D experiments.
-Isolated tests cover the presenter, scheduling and native-resolution
-renderers. Physical latency and normal desktop gameplay remain release checks.
+Vulkan compute 3D supports internal resolutions up to 2048 × 1536 per screen.
+Physical latency and normal desktop gameplay remain release checks.
 
 **Goal:** Minimize the time from a physical button press to the first visible
 response on a fixed-refresh display. Tearing is acceptable. Preserve normal
 emulation speed, guest-visible GPU behavior, audio continuity and input semantics.
 
-Start with the existing software renderer feeding a Vulkan presenter. This
-isolates the cost of presentation before porting the DS graphics pipeline.
-The most promising experiment is to present both completed screens at guest
+Use the software renderer with Vulkan presentation to isolate presentation
+costs. Early presentation attempts to show both completed screens at guest
 VBlank, before the next frame's 3D workload enters the GPU queue.
 
 ## Try the Vulkan backend
@@ -22,11 +21,14 @@ VBlank, before the next frame's 3D workload enters the GPU queue.
 2. In **Config → Video settings**, choose **Software** as the renderer and
    **Vulkan (experimental)** as the display backend. Existing settings retain
    their display backend by default.
-3. To request the installed `VK_LAYER_KHRONOS_validation` layer, set
+3. For high-resolution 3D, open **Vulkan experiments**, enable **Vulkan 2D**
+   and **Vulkan compute 3D**, then select **Internal 3D resolution**.
+   Early presentation and frame pacing are independent of resolution.
+4. To request the installed `VK_LAYER_KHRONOS_validation` layer, set
    `$env:MELONDS_VULKAN_VALIDATION = "1"` before launching melonDS. The
    validation run used `$env:VK_LOADER_LAYERS_DISABLE = "~implicit~"` to
    disable implicit overlays.
-4. For a short timing capture, set `MELONDS_LATENCY_TRACE` to an absolute CSV
+5. For a short timing capture, set `MELONDS_LATENCY_TRACE` to an absolute CSV
    path before launching melonDS. In PowerShell, use
    `$env:MELONDS_LATENCY_TRACE = "C:\traces\melonDS.csv"` with an existing
    destination directory. Run the test and close melonDS normally to write the
@@ -51,13 +53,57 @@ All default to off.
 | **Early presentation** | Attempts to present a completed screen pair at guest VBlank. If the pair or presenter is unavailable, the normal frame boundary remains available. Repeated stalls can disable early attempts during the run. |
 | **Frame pacing** | Adds deadline-based timing when the frame limiter is active on the Vulkan path. |
 | **Vulkan 2D** | Uses GPU compute for native-resolution DS 2D graphics and initially keeps software 3D. The renderer retains a CPU-visible frame and capture path. |
-| **Vulkan compute 3D** | Requires Vulkan 2D. Vulkan compute 3D defaults to 256 × 192 and can fall back to software 3D if initialization or rendering fails. |
+| **Vulkan compute 3D** | Requires Vulkan 2D. Renders 3D into a GPU buffer at the selected scale and keeps a native image for capture and CPU reads. |
 
-Optional `MELONDS_VULKAN_3D_SCALE=2` renders the 3D scene at 512 × 384 and
-resolves it to the native 256 × 192 image for 2D composition and capture.
-Initialization retries at 1× if it cannot allocate the scaled resources.
-Supersampling can change alpha and edge pixels captured into 16-bit guest
-VRAM. Use 1× for exactness comparisons.
+### Internal 3D resolution
+
+The default is **1×**. Higher settings retain fractional vertex positions
+and render more 3D samples per DS pixel. The compositor combines those
+samples with native 2D layers, so a larger window can show finer 3D edges
+while sprites and backgrounds keep their original pixel grid. Window layout,
+touch coordinates and the OpenGL resolution setting are independent.
+
+| Scale | GPU display image per screen | Initial 3D buffers, approximately | Both screen layers |
+| --- | --- | ---: | ---: |
+| 1× | 256 × 192 | 53 MiB | 0.375 MiB |
+| 2× | 512 × 384 | 125 MiB | 1.5 MiB |
+| 4× | 1024 × 768 | 261 MiB | 6 MiB |
+| 8× | 2048 × 1536 | 796 MiB | 24 MiB |
+
+These are calculated sizes with capacity for 16 full-screen layers of tile
+work. The 3D figures include host-visible and device-local buffers. Budget
+separately for span growth, texture images and uploads, the 2D renderer,
+presentation textures per window, swapchains and driver overhead. A higher
+scale increases GPU work and may make it harder to sustain emulation speed.
+
+The setting is saved in `3D.Vulkan.ScaleFactor`. For a temporary override,
+set `$env:MELONDS_VULKAN_3D_SCALE = "8"` before launch. Only `1`, `2`, `4` and
+`8` override the saved setting. Remove the override with
+`Remove-Item Env:MELONDS_VULKAN_3D_SCALE` in that PowerShell session.
+
+If the requested compute or screen resources cannot be initialized, the
+renderer retries lower scales in order, down to 1×. When compute 3D starts
+at a lower scale, an on-screen alert and the log show both the requested
+and active scales. The trace records the active scale in
+`video.renderer.vulkan_scale_fallback`. A compute failure at 1× can leave
+Vulkan 2D running with software 3D. A failed scene at runtime is replayed
+in software. A window that cannot use the GPU image can show native CPU
+pixels. These fallbacks leave the saved preference intact.
+
+Check the window log for the actual GPU image dimensions. In a latency trace,
+`vk3d.scale` reports a successful compute initialization and
+`vk_gpu_source_scale` records the image scale submitted for presentation.
+The `vk_gpu_copy.windowN.top` and `vk_gpu_copy.windowN.bottom` events identify
+the screen copied for window N. Each value encodes the texture width
+multiplied by 1,000,000 plus its height. At 8× this is `2048001536`.
+A `vk_cpu_screen` event indicates a window used CPU screen pixels.
+
+DS display capture still writes native 16-bit VRAM. Resolving more 3D
+samples into one native pixel can change edge colors and alpha, including
+in captures that a game later reads as textures. Use 1× for exact comparisons
+with software rendering.
+
+### Reproducing checks
 
 For a deterministic response on both screens, run the pattern ROM and press
 DS A. For pixel and capture comparisons, record fresh, matched runs of the
@@ -78,9 +124,109 @@ cmake --build build-vulkan --target vulkan-2d-test
 
 The test runs without a swapchain and reports whether validation was active.
 Use the harness instructions to enable synchronization validation and check
-the exit status. [Offscreen renderer checks](tools/vulkan-2d-test/README.md)
+the exit status. For an additional check of shader memory accesses, set
+`$env:VK_LAYER_SYNCVAL_SHADER_ACCESSES_HEURISTIC = "1"` alongside
+`$env:VK_LAYER_VALIDATE_SYNC = "1"` before running the test.
+[Offscreen renderer checks](tools/vulkan-2d-test/README.md)
 
-## Verification to date
+## High-resolution renderer verification
+
+Release source `b77b0e00` passed Windows MinGW Qt 6 builds with Vulkan enabled
+and disabled. All 37 SPIR-V modules passed `spirv-val --target-env vulkan1.3`.
+CPU checks covered frame progress, layout and touch, 3D setup and scheduling.
+The production executable started successfully and had no load-time import
+of `vulkan-1.dll`. ROM playback and texture readbacks used separate test
+relinks on a non-input Windows desktop with dummy audio, an RTX 5080 and
+driver 621.47. Synchronization validation with the shader-access heuristic
+reported **zero Vulkan validation errors** in the offscreen suite and eight
+frontend runs covering 1,269 guest frames.
+
+- The offscreen suite read back both screen layers at 1×, 2×, 4× and 8×.
+  At 8×, fractional vertex motion changed 13,406 samples on the second LCD.
+  Native 3D capture correctly resolved 345 partially covered pixels.
+- The 8× stress scene dispatched 98,304 tile work items. Its measured peak
+  of **835,245,728 bytes** covers 3D buffers, including host-visible staging.
+  Total GPU memory use was outside the scope of this measurement.
+- The live settings test switched from 8× to 2×. **Cancel** restored 8×,
+  then **Accept** saved 4×. OpenGL stayed at 3×. A separate forced 4×
+  limit triggered one warning, delivered all 46 measured submissions at
+  4× and preserved the saved 8× setting. Injected failures also exercised
+  native initialization retry and software scene replay.
+- With both screens visible at 8×, the traces recorded one `.top` and one
+  `.bottom` GPU texture copy at 2048 × 1536 per presented frame. Screen
+  and capture hashes matched for 40 frames of the generated 3D scene with
+  early versus normal presentation and 48 frames of the generated 2D
+  scene with Vulkan versus software rendering.
+
+### Comparison with OpenGL Compute
+
+At 8×, all 88,080,384 pixel samples matched after reducing each RGB channel
+to its upper six bits. This comparison covered both screens at guest frames
+60, 120, 180, 240, 300, 360 and 420 in two commercial boot sequences. Only
+one sequence showed 3D detail, at frames 360 and 420. The other showed
+2D boot screens throughout. Gameplay parity remains unverified.
+
+The generated 3D scene differed from OpenGL in the inset that replays a
+previous capture. Vulkan matched all 1,376,256 inset samples independently
+decoded from guest RGB5551 capture banks B and C. In the generated 2D scene,
+OpenGL differed from Vulkan and software by at most one 6-bit level per channel.
+
+### Host timing at 8×
+
+The limiter targeted 59.8261 fps in a 512 × 768 window on the non-input
+desktop. Vulkan used `IMMEDIATE`. Caches were warm, with validation and
+readbacks disabled. The generated 3D scene ran in the order normal, early,
+legacy, legacy, early, normal. Normal and early used deadline pacing.
+Legacy kept early presentation and used the previous limiter.
+
+| Scene and guest frames | Path | Guest fps | p95 absolute frame interval error (ms) |
+| --- | --- | ---: | ---: |
+| Generated 3D, 61–300 | Vulkan normal | 59.8259 / 59.8332 | 0.446 / 0.426 |
+| Generated 3D, 61–300 | Vulkan early | 59.8291 / 59.8246 | 0.427 / 0.418 |
+| Generated 3D, 61–300 | Vulkan legacy | 59.8346 / 59.8337 | 1.189 / 1.285 |
+| Commercial 3D, 361–600 | Vulkan early | 59.82645 | 0.4457 |
+| Commercial 3D, 361–600 | OpenGL Compute | 59.83663 | 1.2356 |
+
+Early presentation reduced the paired median time from line 192 to the
+present call's return by 0.116 and 0.091 ms versus normal presentation.
+The commercial Vulkan run had a p95 frame interval of 17.128 ms, with all
+240 frames presented early. Across seven Vulkan ranges, all 1,680 frames
+had compute submissions and GPU image completions, with 3,360 full-size
+screen copies. All 1,200 eligible early presents preceded line 215. There
+were no skips, fallbacks, duplicate presents, dropped trace events or failures.
+
+These host timings measure cadence with the limiter on. Unrestricted
+throughput and input-to-photon latency remain unmeasured. The dummy audio
+driver reported underruns, so real audio continuity remains unverified.
+
+### Reproducing the test-only texture readback
+
+1. Run `ninja -C build-vulkan -t commands melonDS` for the release build.
+   From that build directory, repeat the compile commands for
+   `VulkanPresenter.cpp` and `ScreenPanelVulkan.cpp` with
+   `-DMELONDS_VULKAN_PROBE` and separate object and dependency files.
+   Repeat the link command with those two replacement objects and a separate
+   executable name. Leave the production build flags unchanged.
+2. Before launching the test executable, set both variables in PowerShell.
+   Use an existing output directory and guest frame IDs from the value of
+   the `vk.frame` trace event.
+
+   ```powershell
+   $env:MELONDS_VULKAN_PROBE = "C:\traces\shot"
+   $env:MELONDS_VULKAN_PROBE_FRAMES = "120,121,300"
+   ```
+
+3. Show both screens and close normally to flush pending readbacks. Expect
+   one top-down BGRA8 BMP per visible screen and selected GPU-presented
+   frame, such as `shot-w0-f120-top-2048x1536.bmp`. The probe samples the
+   presenter's textures before layout, filtering and OSD. Check for missing
+   frames and keep these readbacks disabled in timing runs.
+
+## Earlier native and 2× supersampling results
+
+The results below predate the high-resolution display path. The earlier 2×
+mode resolved 3D to 256 × 192 before display composition. Its timings,
+shader counts and pixel comparisons apply to that earlier implementation.
 
 - Win32 MinGW Qt 6 release builds passed with `ENABLE_VULKAN` on and off.
   All 36 SPIR-V modules in the scheduling and native-renderer build passed
@@ -317,22 +463,46 @@ disable the early path for that configuration.
 
 ### Rendering and capture
 
-**2D.** Use batched graphics pipelines with scanline-range splits for register,
-palette, OAM and VRAM changes. Preserve affine backgrounds, sprites, windows,
-mosaic, blending, brightness, display FIFO, screen routing and capture.
-Start at native resolution. Keep both screens in a two-layer GPU image.
+**2D.** The [compositor](src/frontend/qt_sdl/Vulkan2D.comp) evaluates native
+DS layers and their priorities per scanline. Where 3D can affect the visible
+result, it combines each high-resolution 3D sample with the appropriate 2D
+layers, including window, blending and brightness effects. It stores both
+screens in a two-layer GPU image at the actual scale. In parallel, it composes
+native pixels using the 3D resolve for CPU consumers and capture mirroring.
 
-**3D.** Port the algorithm in [GPU3D_Compute.cpp](src/GPU3D_Compute.cpp#L633)
-and its [shader variants](src/GPU3D_Compute_shaders.h). Preserve span setup,
-tile binning, work-list generation, indirect rasterization, depth, translucent
-ordering, shadows, edge marking, fog and color conversion. Reuse the
-[texture cache](src/GPU3D_Texcache.h) through a Vulkan loader. Version 3D
-images independently of frame parity because a scene can be repeated.
-Consider a raster alternative only if profiling identifies a compute bottleneck.
+**3D.** [Vulkan compute](src/frontend/qt_sdl/Vulkan3D.cpp) uses the
+[GL Compute algorithm](src/GPU3D_Compute.cpp#L633), its
+[shader variants](src/GPU3D_Compute_shaders.h) and the shared
+[texture cache](src/GPU3D_Texcache.h). At 1×, span setup uses the DS integer
+viewport coordinates. At higher scales it uses the core's four fractional
+bits, including when two vertices on the same native row separate. Binning,
+indirect rasterization, depth, translucent ordering, shadows, edge marking
+and fog all run at the selected resolution. The final pass writes packed
+6-bit RGB and 5-bit alpha into a device-local buffer. A separate compute
+pass resolves each sample block into the native 256 × 192 image using
+alpha-weighted color. At 1× the final pass writes the native buffer directly.
+Both descriptors stay stable across repeated scenes and resets.
 
-**Shaders.** Compile SPIR-V at build time. Create essential pipelines before
-gameplay and cache compatible pipelines across launches. Handle stale caches
-and device limits. Measure cold startup separately from steady-state stalls.
+**Shaders and limits.** SPIR-V is compiled at build time. Pipeline creation
+specializes the scale and tile capacity. The GPU renderers require a shared
+graphics and compute queue and Vulkan 1.3 maintenance4 support. Compute 3D
+needs 12 storage buffers, five combined image samplers and one uniform buffer
+in its descriptor set.
+The renderer checks the storage range, maximum buffer size and allocation
+size. It can reduce tile capacity on a device with a smaller storage range.
+The GPU records the uncapped count, and the CPU rejects an overflow before
+any consumer sees an incomplete scene. Large span and raster dispatches
+use multiple dimensions to stay within workgroup count limits. Between
+consecutive raster variants, a GPU barrier orders writes to the shared
+color, depth and attribute tile buffers.
+
+The expanded X spans use at most 72 MiB initially. When a scene needs more,
+the renderer waits for the previous scene's fence, grows the scratch buffer
+and refreshes its descriptors. At full capacity the X spans alone can reach
+144 MiB at 4× or 288 MiB at 8×, subject to the device's limits.
+`GetVulkan3DStats` reports buffer allocation and peak usage, span and tile
+capacities, high-water counts and the effective scale. Buffer statistics
+include upload staging and exclude images.
 
 **Capture.** Track ownership by physical VRAM bank and block, including aliases.
 Each block can be CPU-valid, GPU-valid or valid on both. Preserve the native
@@ -354,16 +524,18 @@ pending captures before savestates and renderer changes. Compare against
 | 0. Baseline | Buffered CPU trace and analyzer for native, OpenGL and Vulkan presentation. | Guest and host API events are traced. Correlation with a physical press and optical response remains open. |
 | 1. Presenter | Optional Win32 Vulkan, software uploads, one submission slot per window, layout, filtering and OSD. | Isolated validation, pixel checks, resize, multiple windows, live switching and standalone touch mapping passed. Check fullscreen, real touch delivery and live DPI changes on the active desktop. |
 | 2. Scheduling | Primary-first serial presentation on a shared queue with optional combined presents. Opt-in deadline pacing and early presentation can retry at the normal frame boundary. | Isolated traces matched pixels and checked ordering and duplicate presents. Verify pacing and one present per eligible frame on the active desktop with uninterrupted audio. |
-| 3. 2D | Opt-in native-resolution Vulkan composition with software 3D and synchronous guest capture. | Scene and offscreen cases covered scanline changes, brightness, routing and all capture sizes. Extend exact comparisons to broader games and capture sequences. |
-| 4. 3D | Opt-in Vulkan compute rasterization, texture cache and optional 2× supersampling with native resolve. | Native offscreen cases matched software. The normalized OpenGL Compute comparison still has an engine A difference in the 2D scene. Extend exact comparisons on depth, shadow, fog, transparency and repeated scenes. |
+| 3. 2D | Native DS layer evaluation, per-sample 3D composition for display and synchronous native guest capture. | Earlier native tests covered scanline changes, brightness, routing and all capture sizes. Extend comparisons to mixed 2D and 3D layers at each scale. |
+| 4. 3D | Opt-in Vulkan compute rasterization at 1×, 2×, 4× or 8× with a separate native resolve above 1×. | Earlier native offscreen cases matched software. The earlier normalized OpenGL Compute comparison found an engine A difference in the 2D scene. Check depth, shadow, fog, transparency and repeated scenes across scales. |
 | 5. Memory | GPU screen image handoff, lazy CPU resolve and guarded capture mirroring. | Isolated tests covered both handoff boundaries, mirror reuse, CPU writes and alternating dual-screen 3D capture replay. The final-object fixture passed save/load and switching. Broader aliasing, CPU access and dual-screen scenes in games remain open. |
 | 6. Tuning | KHR or EXT swapchain maintenance present fences when available, plus capability probes for other extensions. | Matched host comparisons guided the serial default. Repeat on an active desktop and require repeatable, correct physical latency results before adopting additional tuning. |
 
 The Vulkan 2D compositor can hand off a complete, contiguous screen pair as
-a same-device, two-layer image. The presenter copies each eligible native,
-opaque layer into its own sampled texture on the GPU. Incomplete pairs and
-layers that cannot use that image fall back to the CPU-pixel path when
-available. A missing early pair defers presentation to the normal boundary.
+a same-device, two-layer image. The presenter copies each eligible opaque
+layer into a sampled texture on the GPU at its full internal resolution.
+It keeps the logical screen dimensions at 256 × 192 for layout and touch.
+Incomplete pairs and layers that cannot use that image fall back to the
+CPU-pixel path when available. A missing early pair defers presentation to
+the normal boundary.
 CPU consumers resolve pending 2D output on demand. The next drawing batch
 can also retire pending output before reusing the resources.
 

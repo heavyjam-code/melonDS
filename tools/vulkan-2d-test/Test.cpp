@@ -46,6 +46,10 @@ unsigned waitCount = 0;
 VkDescriptorSet compositorSet {};
 VkBuffer lineData {};
 unsigned directScenes = 0;
+bool rejectScaledScreen = false;
+unsigned rejectedScaledScreens = 0;
+VkImage lastScreenImage {};
+VkExtent3D lastScreenExtent {};
 
 // Inject failures at the callable Vulkan boundary without changing drivers
 // or leaving a live queue submission when the simulated wait failure fires.
@@ -74,16 +78,35 @@ VKAPI_ATTR VkResult VKAPI_CALL Wait(VkDevice dev, u32 count, const VkFence* fenc
 VKAPI_ATTR void VKAPI_CALL UpdateSets(VkDevice dev, u32 count, const VkWriteDescriptorSet* writes,
                                       u32 copies, const VkCopyDescriptorSet* copy)
 {
-    if (count == 4 && writes[0].descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER &&
+    if (count >= 4 && writes[0].descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER &&
         writes[1].descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
     {
         compositorSet = writes[0].dstSet;
         lineData = writes[0].pBufferInfo->buffer;
     }
-    if (count == 1 && writes[0].dstSet == compositorSet && writes[0].dstBinding == 2 &&
+    if (count && writes[0].dstSet == compositorSet && writes[0].dstBinding == 2 &&
         writes[0].pBufferInfo && writes[0].pBufferInfo->buffer != lineData)
         ++directScenes;
     vkUpdateDescriptorSets(dev, count, writes, copies, copy);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL CreateImage(VkDevice dev, const VkImageCreateInfo* info,
+                                          const VkAllocationCallbacks* allocator, VkImage* image)
+{
+    const bool screen = info->format == VK_FORMAT_R32_UINT && info->arrayLayers == VulkanFrameSource::Layers &&
+                        (info->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+    if (screen && rejectScaledScreen && info->extent.width > VulkanFrameSource::Width)
+    {
+        ++rejectedScaledScreens;
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+    const auto result = vkCreateImage(dev, info, allocator, image);
+    if (screen && result == VK_SUCCESS)
+    {
+        lastScreenImage = *image;
+        lastScreenExtent = info->extent;
+    }
+    return result;
 }
 
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL DeviceProc(VkDevice dev, const char* name)
@@ -91,6 +114,7 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL DeviceProc(VkDevice dev, const char* na
     if (!std::strcmp(name, "vkQueueSubmit")) return reinterpret_cast<PFN_vkVoidFunction>(Submit);
     if (!std::strcmp(name, "vkWaitForFences")) return reinterpret_cast<PFN_vkVoidFunction>(Wait);
     if (!std::strcmp(name, "vkUpdateDescriptorSets")) return reinterpret_cast<PFN_vkVoidFunction>(UpdateSets);
+    if (!std::strcmp(name, "vkCreateImage")) return reinterpret_cast<PFN_vkVoidFunction>(CreateImage);
     return vkGetDeviceProcAddr(dev, name);
 }
 
@@ -372,9 +396,9 @@ bool TestLines(bool compute)
     return (directScenes > previousScenes) == compute;
 }
 
-void SetQuad(GPU3D& scene, u32 left, u32 top, u32 width, u32 height)
+void SetQuad(GPU3D& scene, u32 left, u32 top, u32 width, u32 height, u32 index = 0)
 {
-    auto& poly = scene.PolygonRAM[0];
+    auto& poly = scene.PolygonRAM[index];
     poly = {};
     poly.NumVertices = 4;
     poly.FacingView = true;
@@ -383,14 +407,16 @@ void SetQuad(GPU3D& scene, u32 left, u32 top, u32 width, u32 height)
     poly.XTop = left;
     poly.YBottom = top + height;
     poly.XBottom = left + width;
-    poly.Attr = (31 << 16) | (1 << 24);
+    poly.Attr = (31 << 16) | ((index + 1) << 24);
     for (int j = 0; j < 4; ++j)
     {
-        auto& vertex = scene.VertexRAM[j];
+        auto& vertex = scene.VertexRAM[index * 4 + j];
         vertex = {};
         poly.Vertices[j] = &vertex;
         vertex.FinalPosition[0] = j >= 2 ? left + width : left;
         vertex.FinalPosition[1] = (j == 1 || j == 2) ? top + height : top;
+        vertex.HiresPosition[0] = vertex.FinalPosition[0] * 16;
+        vertex.HiresPosition[1] = vertex.FinalPosition[1] * 16;
         vertex.TexCoords[0] = vertex.FinalPosition[0] * 16;
         vertex.TexCoords[1] = vertex.FinalPosition[1] * 16;
         for (int i = 0; i < 3; ++i)
@@ -398,8 +424,8 @@ void SetQuad(GPU3D& scene, u32 left, u32 top, u32 width, u32 height)
         poly.FinalZ[j] = 500;
         poly.FinalW[j] = 0x100;
     }
-    scene.RenderPolygonRAM[0] = &poly;
-    scene.RenderNumPolygons = 1;
+    scene.RenderPolygonRAM[index] = &poly;
+    scene.RenderNumPolygons = index + 1;
 }
 
 // Use the full physical bank as a 256x256 direct-color texture. The 192
@@ -668,6 +694,423 @@ bool TestAlternating3D()
     return true;
 }
 
+bool ReadScreens(const VulkanFrameSource& frame, u32 scale, std::vector<u32>& pixels)
+{
+    const u32 width = VulkanFrameSource::Width * scale;
+    const u32 height = VulkanFrameSource::Height * scale;
+    if (!frame.owner || frame.device != device.device || frame.image != lastScreenImage || frame.scale != scale ||
+        lastScreenExtent.width != width || lastScreenExtent.height != height || lastScreenExtent.depth != 1)
+    {
+        std::fprintf(stderr, "Expected %ux GPU image (%ux%u, two R32_UINT layers), got %ux (%ux%u).\n",
+                     scale, width, height, frame.scale, lastScreenExtent.width, lastScreenExtent.height);
+        return false;
+    }
+
+    struct Readback
+    {
+        VkBuffer buffer {};
+        VkDeviceMemory memory {};
+        VkCommandPool pool {};
+        VkFence fence {};
+        void* mapped {};
+
+        ~Readback()
+        {
+            if (mapped) vkUnmapMemory(device.device, memory);
+            if (buffer) vkDestroyBuffer(device.device, buffer, nullptr);
+            if (memory) vkFreeMemory(device.device, memory, nullptr);
+            if (pool) vkDestroyCommandPool(device.device, pool, nullptr);
+            if (fence) vkDestroyFence(device.device, fence, nullptr);
+        }
+    } readback;
+
+    const size_t size = size_t(width) * height * VulkanFrameSource::Layers;
+    VkBufferCreateInfo buffer {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    buffer.size = size * sizeof(u32);
+    buffer.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    if (vkCreateBuffer(device.device, &buffer, nullptr, &readback.buffer) != VK_SUCCESS)
+        return false;
+    VkMemoryRequirements requirements {};
+    vkGetBufferMemoryRequirements(device.device, readback.buffer, &requirements);
+    VkPhysicalDeviceMemoryProperties memory {};
+    vkGetPhysicalDeviceMemoryProperties(device.physicalDevice, &memory);
+    constexpr auto HostCoherent = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    u32 type = 0;
+    while (type < memory.memoryTypeCount && (!(requirements.memoryTypeBits & (1u << type)) ||
+                                           (memory.memoryTypes[type].propertyFlags & HostCoherent) != HostCoherent))
+        ++type;
+    if (type == memory.memoryTypeCount)
+        return false;
+    VkMemoryAllocateInfo alloc {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    alloc.allocationSize = requirements.size;
+    alloc.memoryTypeIndex = type;
+    if (vkAllocateMemory(device.device, &alloc, nullptr, &readback.memory) != VK_SUCCESS ||
+        vkBindBufferMemory(device.device, readback.buffer, readback.memory, 0) != VK_SUCCESS ||
+        vkMapMemory(device.device, readback.memory, 0, VK_WHOLE_SIZE, 0, &readback.mapped) != VK_SUCCESS)
+        return false;
+
+    VkCommandPoolCreateInfo pool {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+    pool.queueFamilyIndex = device.queueFamily;
+    VkFenceCreateInfo fence {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    if (vkCreateCommandPool(device.device, &pool, nullptr, &readback.pool) != VK_SUCCESS ||
+        vkCreateFence(device.device, &fence, nullptr, &readback.fence) != VK_SUCCESS)
+        return false;
+    VkCommandBufferAllocateInfo commands {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    commands.commandPool = readback.pool;
+    commands.commandBufferCount = 1;
+    VkCommandBuffer cmd {};
+    VkCommandBufferBeginInfo begin {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (vkAllocateCommandBuffers(device.device, &commands, &cmd) != VK_SUCCESS ||
+        vkBeginCommandBuffer(cmd, &begin) != VK_SUCCESS)
+        return false;
+
+    VkBufferImageCopy copy {};
+    copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, VulkanFrameSource::Layers};
+    copy.imageExtent = {width, height, 1};
+    vkCmdCopyImageToBuffer(cmd, frame.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback.buffer, 1, &copy);
+    VkMemoryBarrier barrier {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0,
+                         1, &barrier, 0, nullptr, 0, nullptr);
+    if (vkEndCommandBuffer(cmd) != VK_SUCCESS)
+        return false;
+    VkSubmitInfo submit {VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    submit.commandBufferCount = 1;
+    submit.pCommandBuffers = &cmd;
+    if (vkQueueSubmit(device.queue, 1, &submit, readback.fence) != VK_SUCCESS)
+        return false;
+    if (vkWaitForFences(device.device, 1, &readback.fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS)
+    {
+        vkQueueWaitIdle(device.queue);
+        return false;
+    }
+    const auto* data = static_cast<const u32*>(readback.mapped);
+    pixels.assign(data, data + size);
+    return true;
+}
+
+constexpr u32 ScreenWidth = VulkanFrameSource::Width;
+constexpr u32 ScreenHeight = VulkanFrameSource::Height;
+constexpr u32 NativePixels = ScreenWidth * ScreenHeight;
+constexpr u32 Red = 0xffff0000u, Green = 0xff00ff00u, Blue = 0xff0000ffu, Yellow2D = 0xfffbfb00u;
+constexpr u32 RedBlended = 0xff82007du, GreenBlended = 0xff00827du;
+constexpr u16 CaptureSentinel = 0x5aa5;
+
+void ConfigureScaledScreens(GPU& gpu)
+{
+    gpu.ScreensEnabled = true;
+    auto& main = gpu.GPU2D_A;
+    main.Enabled = true;
+    main.DispCnt = 0x11118; // regular display, 3D BG0 and 1D OBJ tiles
+    main.LayerEnable = 17;
+    main.OBJEnable = true;
+    main.BGCnt[0] = 1;
+    main.BlendCnt = 0x0100; // blend the semi-transparent OBJ with BG0, half each
+    main.EVA = main.EVB = 8;
+
+    auto* oam = reinterpret_cast<u16*>(gpu.OAM);
+    for (u32 i = 0; i < 128; ++i)
+        oam[4 * i] = 0x0200;
+    oam[0] = 0x0400 | 88;
+    oam[1] = 0x4000 | 104;
+    oam[2] = 0;
+    std::fill_n(gpu.VRAM_B, 128, 0x11); // solid 16x16 sprite, palette index 1
+    std::fill_n(gpu.VRAMMap_AOBJ, std::size(gpu.VRAMMap_AOBJ), 2);
+    gpu.VRAMDirty[1][0] = true;
+    auto* palette = reinterpret_cast<u16*>(gpu.Palette);
+    palette[256 + 1] = 0x7c00;
+    palette[512] = 0x03ff;
+
+    gpu.GPU2D_B.Enabled = true;
+    gpu.GPU2D_B.DispCnt = 0x10000;
+    gpu.GPU2D_B.LayerEnable = 0;
+    gpu.VRAMMap_LCDC = 1;
+    gpu.CaptureCnt = 0x81300000u; // native 256x192, source A raw 3D to bank A
+    gpu.GPU3D.RenderDispCnt = 0; // opaque samples with no DS edge antialiasing
+    gpu.GPU3D.RenderClearAttr1 = 0x1f03e0;
+    gpu.GPU3D.RenderClearAttr2 = 0x7fff;
+}
+
+void SetScaledTriangle(GPU3D& scene, u32 fraction)
+{
+    SetQuad(scene, 24, 20, 144, 120);
+    scene.PolygonRAM[0].NumVertices = 3;
+    for (u32 j = 0; j < 3; ++j)
+    {
+        auto& vertex = scene.VertexRAM[j];
+        vertex.HiresPosition[0] += fraction;
+        vertex.FinalColor[1] = vertex.FinalColor[2] = 0;
+    }
+    scene.RenderFrameIdentical = false;
+}
+
+bool RenderScaledFrame(GPU& gpu, u32 scale, std::vector<u32>& image, u16 firstCapturePixel = 0x83e0)
+{
+    auto& renderer = gpu.GetRenderer();
+    auto* capture = reinterpret_cast<u16*>(gpu.VRAM_A);
+    if (gpu.CaptureEnable)
+        std::fill_n(capture, sizeof(gpu.VRAM_A) / sizeof(u16), CaptureSentinel);
+    renderer.Start3DRendering();
+    for (u32 y = 0; y < ScreenHeight; ++y)
+    {
+        gpu.VCount = y;
+        renderer.DrawSprites(y);
+        renderer.DrawScanline(y);
+        // Each native guest row must be available at the end of its callback.
+        if (gpu.CaptureEnable && (capture[y * ScreenWidth] != firstCapturePixel ||
+                                  capture[(y + 1) * ScreenWidth] != CaptureSentinel))
+        {
+            std::fprintf(stderr, "%ux capture was not written synchronously at row %u.\n", scale, y);
+            return false;
+        }
+    }
+    renderer.VBlank();
+    gpu.FinishFrame(263);
+    VulkanFrameSource frame {};
+    return GetVulkanFrameSource(renderer, frame) && ReadScreens(frame, scale, image);
+}
+
+bool CheckTransparentCapture(GPU& gpu, u32 scale, std::vector<u32>& image)
+{
+    const auto* capture = reinterpret_cast<const u16*>(gpu.VRAM_A);
+    const u32 width = ScreenWidth * scale, area = scale * scale;
+    gpu.ScreenSwap = false;
+    gpu.GPU2D_A.LayerEnable = 1;
+    gpu.GPU3D.RenderClearAttr1 = 0x7c00; // transparent blue under an opaque red triangle
+    SetScaledTriangle(gpu.GPU3D, 15);
+    if (!RenderScaledFrame(gpu, scale, image, 0x7c00))
+        return false;
+
+    const auto* live = image.data() + NativePixels * area;
+    u32 partial = 0;
+    for (u32 y = 0; y < ScreenHeight; ++y)
+    {
+        for (u32 x = 0; x < ScreenWidth; ++x)
+        {
+            u32 red = 0;
+            for (u32 sy = 0; sy < scale; ++sy)
+            {
+                for (u32 sx = 0; sx < scale; ++sx)
+                {
+                    const u32 color = live[(y * scale + sy) * width + x * scale + sx];
+                    if (color != Red && color != 0xff000000u)
+                    {
+                        std::fprintf(stderr, "%ux transparent 3D sample unexpectedly showed color %08x.\n", scale, color);
+                        return false;
+                    }
+                    red += color == Red;
+                }
+            }
+            const u32 alpha = (red * 31 + area / 2) / area;
+            const u32 expected = (red ? 0x001fu : 0x7c00u) | (alpha ? 0x8000u : 0);
+            if (capture[y * ScreenWidth + x] != expected)
+            {
+                std::fprintf(stderr, "%ux alpha-weighted capture at (%u,%u) expected %04x, got %04x.\n",
+                             scale, x, y, expected, capture[y * ScreenWidth + x]);
+                return false;
+            }
+            partial += red && red < area;
+        }
+    }
+    std::printf("%ux raw 3D capture alpha-weighted %u partial pixels, omitting the transparent clear RGB in mixed pixels.\n",
+                scale, partial);
+    return partial != 0;
+}
+
+bool TestScaledScreens()
+{
+    std::vector<u32> native;
+    for (u32 scale : {1u, 2u, 4u, 8u})
+    {
+        auto nds = std::make_unique<NDS>();
+        auto& gpu = nds->GPU;
+        gpu.Reset();
+        gpu.SetRenderer(CreateVulkanRenderer(*nds, {}, true, scale));
+        ConfigureScaledScreens(gpu);
+        gpu.CaptureEnable = true;
+        const auto* capture = reinterpret_cast<const u16*>(gpu.VRAM_A);
+        const u32 width = ScreenWidth * scale;
+        const u32 area = scale * scale;
+        const u32 plane = NativePixels * area;
+        std::vector<u32> first;
+        std::vector<u32> image;
+        for (u32 pass = 0; pass < 2; ++pass)
+        {
+            gpu.ScreenSwap = pass == 0;
+            SetScaledTriangle(gpu.GPU3D, pass ? 15 : 1);
+            if (!RenderScaledFrame(gpu, scale, image))
+            {
+                std::fprintf(stderr, "No %ux image for routing pass %u.\n", scale, pass);
+                return false;
+            }
+            const u32* live = image.data() + pass * plane;
+            const u32* sub = image.data() + (pass ^ 1) * plane;
+            if (!std::all_of(sub, sub + plane, [](u32 color) { return color == Yellow2D; }))
+            {
+                std::fprintf(stderr, "%ux routed native 2D layer differs on pass %u.\n", scale, pass);
+                return false;
+            }
+            SoftwareFrame cpu {};
+            if (!gpu.GetSoftwareFrame(cpu) || cpu.planes[pass][92 * ScreenWidth + 106] != RedBlended ||
+                cpu.planes[pass][92 * ScreenWidth + 118] != GreenBlended ||
+                cpu.planes[pass ^ 1][NativePixels - 1] != Yellow2D ||
+                (scale == 1 && !std::equal(live, live + plane, cpu.planes[pass])))
+            {
+                std::fprintf(stderr, "%ux native CPU frame or sprite blending differs on pass %u.\n", scale, pass);
+                return false;
+            }
+            if (scale == 1 && !pass)
+                native.assign(live, live + plane);
+
+            u32 mixed = 0, mixedSprite = 0, different = 0, moved = 0;
+            for (u32 y = 0; y < ScreenHeight; ++y)
+            {
+                for (u32 x = 0; x < ScreenWidth; ++x)
+                {
+                    const bool sprite = x >= 104 && x < 120 && y >= 88 && y < 104;
+                    const u32 red = sprite ? RedBlended : Red;
+                    const u32 green = sprite ? GreenBlended : Green;
+                    u32 countRed = 0;
+                    for (u32 sy = 0; sy < scale; ++sy)
+                    {
+                        for (u32 sx = 0; sx < scale; ++sx)
+                        {
+                            const u32 index = (y * scale + sy) * width + x * scale + sx;
+                            const u32 color = live[index];
+                            if (color != red && color != green)
+                            {
+                                std::fprintf(stderr, "%ux pass %u unexpected screen sample at (%u,%u) + (%u,%u): %08x\n",
+                                             scale, pass, x, y, sx, sy, color);
+                                return false;
+                            }
+                            countRed += color == red;
+                            different += color != native[y * ScreenWidth + x];
+                            moved += pass && color != first[index];
+                        }
+                    }
+                    if (countRed && countRed != area)
+                        (sprite ? mixedSprite : mixed)++;
+
+                    // Opaque red/green samples have equal resolve weights.
+                    // Recover the unblended colors within the sprite's native
+                    // footprint too, since raw 3D capture must omit the OBJ.
+                    const u32 r = (countRed * 63 + area / 2) / area;
+                    const u32 g = ((area - countRed) * 63 + area / 2) / area;
+                    const u32 expected = 0x8000u | (r >> 1) | ((g >> 1) << 5);
+                    if (capture[y * ScreenWidth + x] != expected)
+                    {
+                        std::fprintf(stderr, "%ux raw 3D capture at (%u,%u) expected %04x, got %04x.\n",
+                                     scale, x, y, expected, capture[y * ScreenWidth + x]);
+                        return false;
+                    }
+                    const auto expand = [](u32 value) { return (value << 2) | (value >> 4); };
+                    const u32 cpuRed = sprite ? (r + 1) / 2 : r;
+                    const u32 cpuGreen = sprite ? (g + 1) / 2 : g;
+                    const u32 expectedCpu = 0xff000000u | (expand(cpuRed) << 16) | (expand(cpuGreen) << 8) |
+                                            (sprite ? 0x7du : 0u);
+                    if (cpu.planes[pass][y * ScreenWidth + x] != expectedCpu)
+                    {
+                        std::fprintf(stderr, "%ux native screen at (%u,%u) expected %08x, got %08x.\n",
+                                     scale, x, y, expectedCpu, cpu.planes[pass][y * ScreenWidth + x]);
+                        return false;
+                    }
+                }
+            }
+            if (!std::all_of(capture + NativePixels, capture + sizeof(gpu.VRAM_A) / sizeof(u16),
+                             [](u16 value) { return value == CaptureSentinel; }) ||
+                (scale == 1 ? (mixed || mixedSprite || different) : (!mixed || !mixedSprite || !different)))
+                return false;
+            if (pass && ((moved != 0) != (scale > 1)))
+            {
+                std::fprintf(stderr, "%ux fractional movement changed %u output pixels.\n", scale, moved);
+                return false;
+            }
+            if (!pass)
+                first.assign(live, live + plane);
+            std::printf("%ux GPU image %ux%u x2, LCD %u has %u covered edge blocks (%u under OBJ), "
+                        "%u samples different from nearest 1x, %u changed by fractional motion.\n",
+                        scale, width, ScreenHeight * scale, pass, mixed, mixedSprite, different, moved);
+        }
+
+        Vulkan3DStats stats {};
+        if (scale == 8)
+        {
+            if (!CheckTransparentCapture(gpu, scale, image))
+                return false;
+            auto& scene = gpu.GPU3D;
+            gpu.CaptureEnable = false;
+            gpu.GPU2D_A.LayerEnable = 1;
+            scene.RenderXPos = 511; // signed -1, first native column has no 3D sample
+            SetQuad(scene, 0, 0, ScreenWidth, ScreenHeight);
+            SetQuad(scene, 0, 0, ScreenWidth, ScreenHeight, 1);
+            for (u32 j = 4; j < 8; ++j)
+            {
+                scene.VertexRAM[j].FinalColor[0] = scene.VertexRAM[j].FinalColor[1] = 0;
+                scene.PolygonRAM[1].FinalZ[j - 4] = 300;
+            }
+            // Both full-screen polygons share a raster variant. At 8x each
+            // touches 49,152 raster tiles, so one dispatch must cover 98,304.
+            if (!RenderScaledFrame(gpu, scale, image) || !GetVulkan3DStats(gpu.GetRenderer(), stats) ||
+                stats.peakWorkTiles < 98304)
+            {
+                std::fprintf(stderr, "8x raster dispatch did not cover all work items (%u reported).\n", stats.peakWorkTiles);
+                return false;
+            }
+            for (u32 y = 0; y < ScreenHeight * scale; ++y)
+            {
+                const u32* line = image.data() + plane + y * width;
+                if (!std::all_of(line, line + scale, [](u32 color) { return color == 0xff000000u; }) ||
+                    !std::all_of(line + scale, line + width, [](u32 color) { return color == Blue; }))
+                {
+                    std::fprintf(stderr, "8x depth/scroll stress image differs at row %u.\n", y);
+                    return false;
+                }
+            }
+            std::printf("8x dispatched %u work tiles with peak allocation %llu buffer bytes, "
+                        "span capacity %u, work-tile capacity %u.\n", stats.peakWorkTiles,
+                        static_cast<unsigned long long>(stats.peakBufferBytes), stats.spanCapacity, stats.workTileCapacity);
+        }
+        if (VulkanRendererLevel(gpu.GetRenderer()) != 2 || !GetVulkan3DStats(gpu.GetRenderer(), stats) ||
+            stats.requestedScale != scale || stats.scale != scale)
+        {
+            std::fprintf(stderr, "Unexpected downgrade from requested %ux compute 3D (actual %ux).\n", scale, stats.scale);
+            return false;
+        }
+    }
+    return true;
+}
+
+bool TestScaledImageFallback()
+{
+    auto nds = std::make_unique<NDS>();
+    auto& gpu = nds->GPU;
+    gpu.Reset();
+    const unsigned before = rejectedScaledScreens;
+    rejectScaledScreen = true;
+    gpu.SetRenderer(CreateVulkanRenderer(*nds, {}, true, 8));
+    rejectScaledScreen = false;
+    ConfigureScaledScreens(gpu);
+    gpu.ScreenSwap = true;
+    gpu.CaptureEnable = false;
+    SetScaledTriangle(gpu.GPU3D, 1);
+    std::vector<u32> image;
+    SoftwareFrame cpu {};
+    Vulkan3DStats stats {};
+    if (rejectedScaledScreens == before || VulkanRendererLevel(gpu.GetRenderer()) != 2 ||
+        !GetVulkan3DStats(gpu.GetRenderer(), stats) || stats.requestedScale != 8 || stats.scale != 1 ||
+        !RenderScaledFrame(gpu, 1, image) ||
+        !gpu.GetSoftwareFrame(cpu) || !std::equal(image.data(), image.data() + NativePixels, cpu.planes[0]) ||
+        !std::equal(image.data() + NativePixels, image.data() + 2 * NativePixels, cpu.planes[1]))
+    {
+        std::fprintf(stderr, "Scaled image allocation failure did not render coherent 1x GPU and CPU frames.\n");
+        return false;
+    }
+    std::puts("Scaled compositor allocation failure recovered with native Vulkan compute and two native GPU layers.");
+    return true;
+}
+
 bool TestHandoff()
 {
     auto nds = std::make_unique<NDS>();
@@ -815,7 +1258,8 @@ bool Test3DFallback()
     for (bool deferred : {false, true})
     {
         gpu.Reset();
-        gpu.SetRenderer(CreateVulkanRenderer(*nds, {}, true));
+        const u32 scale = deferred ? 8 : 1;
+        gpu.SetRenderer(CreateVulkanRenderer(*nds, {}, true, scale));
         auto& renderer = gpu.GetRenderer();
         if (VulkanRendererLevel(renderer) != 2)
             return false;
@@ -854,6 +1298,12 @@ bool Test3DFallback()
             pixels.planes[0][0] != 0xffff0000u || pixels.planes[0][256 * 192 - 1] != 0xffff0000u ||
             !gpu.VRAMDirty[0][0])
             return false;
+        VulkanFrameSource frame {};
+        std::vector<u32> image;
+        if (!GetVulkanFrameSource(renderer, frame) || !ReadScreens(frame, scale, image) ||
+            !std::all_of(image.data(), image.data() + NativePixels * scale * scale,
+                         [](u32 color) { return color == Red; }))
+            return false;
         renderer.Start3DRendering();
         gpu.VCount = 0;
         renderer.DrawScanline(0);
@@ -875,7 +1325,8 @@ bool GetVulkanDeviceView(const std::shared_ptr<VulkanPresenter::Device>&, Vulkan
 int main()
 {
     const bool ok = InitDevice() && TestLines(false) && TestLines(true) && TestCaptureReuse() && TestAlternating3D() &&
-                    TestHandoff() && TestEarlyPublication() && Test3DFallback() && TestVulkan3D(device);
+                    TestHandoff() && TestEarlyPublication() && Test3DFallback() && TestVulkan3D(device) &&
+                    TestScaledScreens() && TestScaledImageFallback();
     ShutdownDevice();
     std::printf("%s, %u Vulkan validation errors\n", ok ? "PASS" : "FAIL", validationErrors.load());
     return !ok || validationErrors.load() != 0;
