@@ -25,6 +25,7 @@
 #include <vector>
 #include <string>
 #include <algorithm>
+#include <cmath>
 
 #include <SDL2/SDL.h>
 
@@ -58,6 +59,8 @@
 
 #ifdef VULKAN_ENABLED
 #include <qt_windows.h>
+#include <chrono>
+#include "FramePacer.h"
 #endif
 
 using namespace melonDS;
@@ -126,6 +129,14 @@ void EmuThread::updateVideoSettings()
         .HiresCoordinates = cfg.GetBool("3D.GL.HiresCoordinates"),
         .BetterPolygons = cfg.GetBool("3D.GL.BetterPolygons")
     };
+#ifdef VULKAN_ENABLED
+    next.vulkan = next.renderer == renderer3D_Software && emuInstance->mainWindow && emuInstance->mainWindow->hasVulkan();
+    if (next.vulkan)
+    {
+        next.early = cfg.GetBool("Screen.VulkanEarlyPresent");
+        next.pacing = cfg.GetBool("Screen.VulkanFramePacing");
+    }
+#endif
     QMutexLocker lock(&videoConfigMutex);
     pendingVideo = next;
     videoSettingsDirty = true;
@@ -170,6 +181,9 @@ void EmuThread::run()
     double lastTime = SDL_GetPerformanceCounter() * perfCountsSec;
     double frameLimitError = 0.0;
     double lastMeasureTime = lastTime;
+#ifdef VULKAN_ENABLED
+    FramePacer pacer;
+#endif
 
     u32 winUpdateCount = 0, winUpdateFreq = 1;
     u8 dsiVolumeLevel = 0x1F;
@@ -186,10 +200,19 @@ void EmuThread::run()
         if (emuInstance->instanceID == 0)
             MPInterface::Get().Process();
 
-        if (LatencyTrace::Enabled() && (emuStatus == emuStatus_Running || emuStatus == emuStatus_FrameStep))
+        const bool advancing = emuStatus == emuStatus_Running || emuStatus == emuStatus_FrameStep;
+#ifdef VULKAN_ENABLED
+        const bool paceFrame = emuStatus == emuStatus_Running && vulkanPacing();
+        const auto pacingStart = paceFrame ? FramePacer::Clock::now() : FramePacer::Clock::time_point {};
+#endif
+        if (LatencyTrace::Enabled() && advancing)
             LatencyTrace::BeginFrame();
 
-        emuInstance->inputProcess();
+#ifdef VULKAN_ENABLED
+        if (advancing)
+            prepareVideoFrame();
+#endif
+        const auto input = emuInstance->inputProcess();
 
         if (emuInstance->hotkeyPressed(HK_FrameLimitToggle)) emit windowLimitFPSChange();
 
@@ -270,6 +293,13 @@ void EmuThread::run()
                     QMutexLocker lock(&videoConfigMutex);
                     video = pendingVideo;
                 }
+#ifdef VULKAN_ENABLED
+                if (!video.early)
+                {
+                    slowEarlyPresents = 0;
+                    earlyDisabled = false;
+                }
+#endif
                 emuInstance->renderLock.lock();
                 if (useOpenGL)
                 {
@@ -289,12 +319,11 @@ void EmuThread::run()
             }
 
             // process input and hotkeys
-            const u32 inputMask = emuInstance->inputMask;
-            LatencyTrace::Mark("input.apply", inputMask);
-            emuInstance->nds->SetKeyMask(inputMask);
+            LatencyTrace::Mark("input.apply", input.Keys);
+            emuInstance->nds->SetKeyMask(input.Keys);
 
-            if (emuInstance->isTouching)
-                emuInstance->nds->TouchScreen(emuInstance->touchX, emuInstance->touchY);
+            if (input.Touching)
+                emuInstance->nds->TouchScreen(input.TouchX, input.TouchY);
             else
                 emuInstance->nds->ReleaseScreen();
 
@@ -351,7 +380,11 @@ void EmuThread::run()
             else
             {
                 LatencyTrace::Mark("guest.frame.begin");
+#ifdef VULKAN_ENABLED
+                nlines = runGuestFrame();
+#else
                 nlines = emuInstance->nds->RunFrame();
+#endif
                 LatencyTrace::Mark("guest.frame.end", nlines);
             }
 
@@ -364,7 +397,10 @@ void EmuThread::run()
             if (emuInstance->firmwareSave)
                 emuInstance->firmwareSave->CheckFlush();
 
-            emuInstance->drawScreen();
+#ifdef VULKAN_ENABLED
+            if (compilingShaders || !earlyPresented)
+#endif
+                emuInstance->drawScreen();
 
 #ifdef MELONCAP
             MelonCap::Update();
@@ -402,10 +438,13 @@ void EmuThread::run()
             slowmo = enableslowmo;
             emuInstance->updateFastForwardMute(fastforward);
 
-            if (slowmo) emuInstance->curFPS = emuInstance->slowmoFPS;
-            else if (fastforward) emuInstance->curFPS = emuInstance->fastForwardFPS;
-            else if (!emuInstance->doLimitFPS && !emuInstance->doAudioSync) emuInstance->curFPS = 1000.0;
-            else emuInstance->curFPS = emuInstance->targetFPS;
+            const bool limitFPS = emuInstance->doLimitFPS.load(std::memory_order_relaxed);
+            const bool syncAudio = emuInstance->doAudioSync.load(std::memory_order_relaxed);
+            double selectedFPS = emuInstance->targetFPS;
+            if (slowmo) selectedFPS = emuInstance->slowmoFPS;
+            else if (fastforward) selectedFPS = emuInstance->fastForwardFPS;
+            else if (!limitFPS && !syncAudio) selectedFPS = 1000.0;
+            emuInstance->curFPS.store(selectedFPS, std::memory_order_relaxed);
 
             if (emuInstance->audioDSiVolumeSync && emuInstance->nds->ConsoleType == 1)
             {
@@ -420,18 +459,46 @@ void EmuThread::run()
                 emuInstance->audioVolume = volumeLevel * (256.0 / 31.0);
             }
 
-            if (emuInstance->doAudioSync && !(fastforward || slowmo))
+            if (syncAudio && !(fastforward || slowmo))
             {
                 LatencyTrace::Mark("audio.sync.begin");
                 emuInstance->audioSync();
                 LatencyTrace::Mark("audio.sync.end");
             }
 
-            double frametimeStep = nlines / (emuInstance->curFPS * 263.0);
+            double frametimeStep = nlines / (selectedFPS * 263.0);
 
             if (frametimeStep < 0.001) frametimeStep = 0.001;
 
-            if (emuInstance->doLimitFPS)
+#ifdef VULKAN_ENABLED
+            const bool useDeadline = paceFrame && limitFPS && vulkanPacing() &&
+                                     !compilingShaders && std::isfinite(frametimeStep);
+            if (useDeadline)
+            {
+                using Clock = FramePacer::Clock;
+                using Nanoseconds = std::chrono::nanoseconds;
+                const auto now = Clock::now();
+                const auto period = std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(frametimeStep));
+                const auto [deadline, rebaseLateness] = pacer.Advance(pacingStart, now, period, selectedFPS);
+                if (rebaseLateness != Clock::duration::zero())
+                    LatencyTrace::Mark("pacer.deadline.rebase", std::chrono::duration_cast<Nanoseconds>(rebaseLateness).count());
+                if (deadline > now)
+                {
+                    LatencyTrace::Mark("pacer.deadline.wait.begin", std::chrono::duration_cast<Nanoseconds>(deadline - now).count());
+                    pacer.WaitUntil(deadline);
+                    if (LatencyTrace::Enabled())
+                        LatencyTrace::Mark("pacer.deadline.wait.end", std::chrono::duration_cast<Nanoseconds>(Clock::now() - deadline).count());
+                }
+                frameLimitError = 0.0;
+                lastTime = SDL_GetPerformanceCounter() * perfCountsSec;
+            }
+            else
+                pacer.Reset();
+
+            if (!useDeadline && limitFPS)
+#else
+            if (limitFPS)
+#endif
             {
                 double curtime = SDL_GetPerformanceCounter() * perfCountsSec;
 
@@ -484,6 +551,9 @@ void EmuThread::run()
         else
         {
             // paused
+#ifdef VULKAN_ENABLED
+            pacer.Reset();
+#endif
             nframes = 0;
             lastTime = SDL_GetPerformanceCounter() * perfCountsSec;
             lastMeasureTime = lastTime;
@@ -501,6 +571,68 @@ void EmuThread::run()
         handleMessages();
     }
 }
+
+#ifdef VULKAN_ENABLED
+void EmuThread::prepareVideoFrame()
+{
+    earlyReady = false;
+    if (!video.vulkan || !emuActive || emuInstance->nds->GPU.GetRenderer().NeedsShaderCompile())
+        return;
+
+    // Reclaim the one display slot before polling. A busy slot only defers
+    // the early attempt. The normal frame boundary will check again.
+    LatencyTrace::Mark("vk.admission.begin");
+    earlyReady = emuInstance->prepareVideoFrame();
+    LatencyTrace::Mark("vk.admission.end", earlyReady);
+}
+
+u32 EmuThread::runGuestFrame()
+{
+    auto& nds = *emuInstance->nds;
+    earlyPresented = false;
+    u32 lines;
+    if (video.early && earlyReady && !earlyDisabled)
+    {
+        // The callback borrows both planes only until it returns. The core
+        // may leave RunFrame without VBlank, e.g. when the guest sleeps.
+        struct ClearCallback
+        {
+            GPU& gpu;
+            ~ClearCallback() { gpu.SetFrameReadyCallback(nullptr, nullptr); }
+        } clear {nds.GPU};
+        nds.GPU.SetFrameReadyCallback([](void* data, const SoftwareFrame& frame)
+        {
+            static_cast<EmuThread*>(data)->onFrameReady(frame);
+        }, this);
+        lines = nds.RunFrame();
+    }
+    else
+        lines = nds.RunFrame();
+    return lines;
+}
+
+void EmuThread::onFrameReady(const SoftwareFrame& frame)
+{
+    using namespace std::chrono;
+    LatencyTrace::Mark("vk.early.begin", frame.id);
+    const auto start = steady_clock::now();
+    earlyPresented = emuInstance->presentEarly(frame);
+    const auto elapsed = steady_clock::now() - start;
+    LatencyTrace::Mark(earlyPresented ? "vk.early.presented" : "vk.early.retry", frame.id);
+
+    // Repeated WSI stalls inside guest execution can disrupt audio and
+    // scanline timing. Allow isolated resize stalls and retry on re-enable.
+    slowEarlyPresents = elapsed > milliseconds(2) ? slowEarlyPresents + 1 : 0;
+    if (slowEarlyPresents >= 3)
+    {
+        earlyDisabled = true;
+        LatencyTrace::Mark("vk.early.disabled", duration_cast<nanoseconds>(elapsed).count());
+        Platform::Log(Platform::LogLevel::Warn, "Vulkan: early presentation disabled after repeated stalls\n");
+        emuInstance->osdAddMessage(0xFFA0A0, "Early presentation stalled, using end of frame");
+    }
+}
+
+#endif
 
 void EmuThread::sendMessage(Message msg, std::optional<MessageType> first)
 {

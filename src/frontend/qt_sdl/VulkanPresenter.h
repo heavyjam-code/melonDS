@@ -29,7 +29,8 @@
 //
 // Threading: calls are not synchronized internally. All presenters sharing a
 // Device also share its queue, so calls on any of them must be serialized by the
-// caller. present() may run on a different thread than construction/destruction.
+// caller. That includes anything else using the queue through VulkanDeviceView.h.
+// present() may run on a different thread than construction/destruction.
 //
 // Lifetime: the window must outlive the presenter. The constructor and destructor
 // may send messages to the thread owning the window, so that thread must either be
@@ -61,17 +62,32 @@ public:
 
     enum class Result
     {
-        // The frame was queued for display.
+        // The frame was queued for display. For prepareFrame(), the presenter is ready
+        // for the next one.
         Presented,
 
         // Nothing was shown, but the presenter is still usable: the window is
-        // minimized, the previous frames are still in flight, or the swapchain
-        // had to be rebuilt. Try again with the next frame.
+        // minimized, the previous frame is still in flight, or the swapchain had
+        // to be rebuilt. Try again with the next frame.
         Skipped,
 
         // The device was lost or can't present to this window. valid() returns
         // false from now on. See valid() for how to recover.
         Failed,
+    };
+
+    // One window of presentBatch().
+    struct BatchItem
+    {
+        VulkanPresenter* presenter;
+
+        // Same as for present()
+        uint32_t width, height;
+        const Layer* layers;
+        size_t count;
+
+        // Set for every item before presentBatch() returns.
+        Result result;
     };
 
     // hwnd: native window handle (HWND).
@@ -83,15 +99,37 @@ public:
     VulkanPresenter(const VulkanPresenter&) = delete;
     VulkanPresenter& operator=(const VulkanPresenter&) = delete;
 
-    // False if initialization failed, or after present() returned Failed.
+    // False if initialization failed, or after anything returned Failed.
     // To recover, destroy this presenter and create a new one, or fall back to
     // another presentation path.
     bool valid() const;
+
+    // Checks whether the GPU is done with the previous frame, and reclaims what it used.
+    // Meant to be called before sampling input, so that this work doesn't delay the frame
+    // which depends on it. Never waits, and doesn't display anything.
+    //
+    // This is optional. If it returns Skipped or isn't called at all, present() checks again.
+    // Each window only ever has a single frame in flight.
+    Result prepareFrame();
 
     // Draws the layers in order over a black background, and queues the result for
     // display. width and height are the window's client size in physical pixels.
     // Pixel data is copied before this returns.
     Result present(uint32_t width, uint32_t height, const Layer* layers, size_t count);
+
+    // Like calling present() for each of the items, but displays them with a single present
+    // operation where possible. They should all use the same device, and each presenter can
+    // only be in here once. All of the pointers have to stay valid until this returns.
+    //
+    // The first item has priority, so it should be the primary window. It never waits for
+    // another window which isn't immediately ready. Those are handled after it was displayed.
+    static void presentBatch(BatchItem* items, size_t count);
+
+    // Identifies this window in the latency trace, 0 by default. This is the value of its
+    // vk_acquire, vk_submit and vk_present events, and part of the name of its vk_gpu_ns event.
+    // Presents of several windows are recorded once as vk_present_batch instead, with the
+    // number of windows as the value.
+    void setTraceWindow(int window);
 
 private:
     struct Impl;

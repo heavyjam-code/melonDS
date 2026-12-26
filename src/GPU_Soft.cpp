@@ -460,4 +460,11 @@ bool SoftRenderer::GetSoftwareFrame(SoftwareFrame& frame) const noexcept
     return true;
 }
 
+bool SoftRenderer::GetDrawingSoftwareFrame(SoftwareFrame& frame) const noexcept
+{
+    frame.planes[0] = Framebuffer[BackBuffer][0];
+    frame.planes[1] = Framebuffer[BackBuffer][1];
+    return true;
+}
+
 }

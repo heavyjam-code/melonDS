@@ -56,6 +56,7 @@ private:
     friend class SoftRenderer3D;
 
     bool GetSoftwareFrame(SoftwareFrame& frame) const noexcept override;
+    bool GetDrawingSoftwareFrame(SoftwareFrame& frame) const noexcept override;
 
     u32* const* GetFrontBuffer() const noexcept { return Framebuffer[BackBuffer ^ 1]; }
     u32* Framebuffer[2][2];

@@ -487,6 +487,20 @@ EmuInstance::DrawGuard::~DrawGuard()
     instance.afterDraw.clear();
 }
 
+bool EmuInstance::prepareVideoFrame()
+{
+    DrawGuard guard(*this);
+    if (!guard || !mainWindow || !mainWindow->vulkanPanel) return false;
+    const bool ready = mainWindow->vulkanPanel->prepareFrame();
+    return ready && numWindows == 1;
+}
+
+bool EmuInstance::presentEarly(const SoftwareFrame& frame)
+{
+    DrawGuard guard(*this);
+    if (!guard || numWindows != 1 || !mainWindow || !mainWindow->vulkanPanel) return false;
+    return mainWindow->vulkanPanel->presentFrame(&frame) == VulkanPresenter::Result::Presented;
+}
 #endif
 
 void EmuInstance::drawScreen()
@@ -494,10 +508,27 @@ void EmuInstance::drawScreen()
 #ifdef VULKAN_ENABLED
     DrawGuard guard(*this);
     if (!guard) return;
+    ScreenPanelVulkan* panels[kMaxWindows];
+    size_t count = 0;
 #endif
+
     for (auto* window : windowList)
-        if (window) window->drawScreen();
+    {
+        if (!window) continue;
+#ifdef VULKAN_ENABLED
+        if (numWindows > 1 && window->vulkanPanel)
+        {
+            panels[count++] = window->vulkanPanel;
+            continue;
+        }
+#endif
+        window->drawScreen();
+    }
+#ifdef VULKAN_ENABLED
+    if (count) ScreenPanelVulkan::presentWindows(panels, count);
+#endif
 }
+
 
 int EmuInstance::lastSep(const std::string& path)
 {

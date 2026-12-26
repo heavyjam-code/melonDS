@@ -46,3 +46,25 @@ python tools/latency-trace.py "$env:MELONDS_LATENCY_TRACE"
 The CSV records host timing for input, guest execution, native or OpenGL
 presentation, audio synchronization and frame limiting. Physical latency
 requires a synchronized input trigger and a camera or light sensor.
+
+## Software frame handoff
+
+Run the standalone C++17 eligibility tests from the repository root.
+
+```powershell
+g++ -std=c++17 -Isrc tools/latency-test/software_frame_progress.cpp -o "$env:TEMP/software-frame-progress.exe"
+& "$env:TEMP/software-frame-progress.exe"
+```
+
+With `MELONDS_LATENCY_TRACE` set to a CSV path, set `MELONDS_FRAME_HASHES=1`
+for frame-by-frame pixel checks. `frame.hash.top` and `frame.hash.bottom` hash
+the physical screens at the normal swap. `frame.hash.early.top` and
+`frame.hash.early.bottom` hash the early pair when the callback ran. Each hash
+is XXH3-64 over the packed BGR bytes, reported as a signed 64-bit trace value.
+`gpu.frame.ready` carries the software pair ID at the early callback.
+
+`frame.hash.capture_active` is `1` if display capture was active during the
+frame, or `0` otherwise. An active capture also records `frame.hash.vram_a`
+through `frame.hash.vram_d` over the four physical 128 KiB CPU VRAM banks at
+the swap. Hashes are collected only for software frames and add CPU work to
+the trace.

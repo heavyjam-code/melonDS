@@ -24,11 +24,12 @@
 namespace melonDS
 {
 
-// A view of both screens after the software renderer's end-of-frame swap.
-// A successful handoff makes both planes ready for CPU reads.
+// A view of both screens, ready for CPU reads. The same ID identifies the
+// pair at the optional VBlank callback and after its end-of-frame swap.
 // Each plane is tightly packed, top-to-bottom BGRA8 (u32 0xAARRGGBB). Ignore alpha.
-// The renderer owns the pixels. Consume or copy them on the emulation thread
-// before advancing emulation, loading a savestate or altering the renderer.
+// The renderer owns the pixels. Consume or copy them on the emulation thread,
+// during the callback for an early view or before emulation advances for a
+// completed view. Reset, stop, savestate load and renderer changes invalidate views.
 struct SoftwareFrame
 {
     static constexpr u32 Width = 256;
@@ -38,6 +39,39 @@ struct SoftwareFrame
     const u32* planes[2] {}; // Physical top and bottom screens, respectively.
     u64 id = 0; // Each completed pair has a new ID within the GPU's lifetime.
 };
+
+namespace detail
+{
+
+// A publication needs every physical row of the current frame in order, with
+// the corresponding guest VCOUNT, followed by the normal VBlank boundary.
+class SoftwareFrameProgress
+{
+public:
+    void Begin(bool eligible) noexcept { NextLine = eligible ? 0 : Inactive; }
+    void Cancel() noexcept { NextLine = Inactive; }
+
+    void DrawnScanline(u32 line, u32 vcount) noexcept
+    {
+        if (line == NextLine && line == vcount && line < SoftwareFrame::Height)
+            ++NextLine;
+        else
+            Cancel();
+    }
+
+    bool Seal(u32 line, bool eligible) noexcept
+    {
+        bool ready = eligible && line == SoftwareFrame::Height && NextLine == line;
+        Cancel();
+        return ready;
+    }
+
+private:
+    static constexpr u32 Inactive = SoftwareFrame::Height + 1;
+    u32 NextLine = Inactive;
+};
+
+}
 
 }
 

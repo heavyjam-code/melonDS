@@ -43,6 +43,8 @@ void VideoSettingsDialog::updateControls()
     ui->cbxDisplayBackend->setEnabled(softwareRenderer);
     ui->cbxDisplayBackend->setCurrentIndex(ui->cbxDisplayBackend->findData(static_cast<int>(backend)));
     updateVSyncControls(backend == ScreenDisplayBackend::OpenGL);
+    bool vulkanDisplay = softwareRenderer && backend == ScreenDisplayBackend::Vulkan;
+    ui->grpVulkanOptions->setEnabled(vulkanDisplay);
     ui->cbSoftwareThreaded->setEnabled(softwareRenderer);
     ui->cbxGLResolution->setEnabled(!softwareRenderer);
     ui->cbBetterPolygons->setEnabled(renderer == renderer3D_OpenGL);
@@ -91,7 +93,23 @@ VideoSettingsDialog::VideoSettingsDialog(QWidget* parent) : QDialog(parent), ui(
 #ifdef VULKAN_ENABLED
     ui->cbxDisplayBackend->addItem(tr("Vulkan (experimental)"), static_cast<int>(ScreenDisplayBackend::Vulkan));
     ui->cbxDisplayBackend->setToolTip(tr("Vulkan is experimental on Windows. If Vulkan cannot start, melonDS uses the native display."));
+#else
+    ui->grpVulkanOptions->hide();
 #endif
+
+    auto bindVulkanOption = [this, &cfg](QCheckBox* option, const char* key, bool& oldValue)
+    {
+        oldValue = cfg.GetBool(key);
+        option->setChecked(oldValue);
+        connect(option, &QCheckBox::clicked, this, [this, key](bool checked)
+        {
+            emuInstance->getGlobalConfig().SetBool(key, checked);
+            updateControls();
+            emit updateVideoSettings(false);
+        });
+    };
+    bindVulkanOption(ui->cbVulkanEarlyPresent, "Screen.VulkanEarlyPresent", oldVulkanEarlyPresent);
+    bindVulkanOption(ui->cbVulkanFramePacing, "Screen.VulkanFramePacing", oldVulkanFramePacing);
 
     ui->cbVSync->setChecked(oldVSync != 0);
     ui->sbVSyncInterval->setValue(oldVSyncInterval);
@@ -133,6 +151,8 @@ void VideoSettingsDialog::on_VideoSettingsDialog_rejected()
     cfg.SetInt("3D.Renderer", oldRenderer);
     cfg.SetBool("Screen.UseGL", oldGLDisplay);
     cfg.SetBool("Screen.UseVulkan", oldVulkanDisplay);
+    cfg.SetBool("Screen.VulkanEarlyPresent", oldVulkanEarlyPresent);
+    cfg.SetBool("Screen.VulkanFramePacing", oldVulkanFramePacing);
     cfg.SetBool("Screen.VSync", oldVSync);
     cfg.SetInt("Screen.VSyncInterval", oldVSyncInterval);
     cfg.SetBool("3D.Soft.Threaded", oldSoftThreaded);

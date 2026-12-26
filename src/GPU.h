@@ -78,6 +78,11 @@ public:
     // Returns the latest completed software frame, or clears the view if unavailable.
     bool GetSoftwareFrame(SoftwareFrame& frame) const noexcept;
 
+    using FrameReadyCallback = void (*)(void*, const SoftwareFrame&);
+    // Register before RunFrame and clear on its return. The callback runs at
+    // most once, on the emulation thread, and must not reenter emulation.
+    void SetFrameReadyCallback(FrameReadyCallback callback, void* userdata) noexcept;
+
     u8* GetUniqueBankPtr(u32 mask, u32 offset) noexcept;
     const u8* GetUniqueBankPtr(u32 mask, u32 offset) const noexcept;
 
@@ -801,6 +806,11 @@ private:
     bool UsesDisplayFIFO();
     void SampleDisplayFIFO(u32 offset, u32 num);
 
+    bool CanPublishSoftwareFrame() const noexcept;
+    void PublishSoftwareFrame(u32 line) noexcept;
+    void InvalidateSoftwareFrame() noexcept;
+    void TraceCompletedSoftwareFrame() const noexcept;
+
     bool VCountOverride = false;
     u16 NextVCount = 0;
 
@@ -810,7 +820,12 @@ private:
 
     std::unique_ptr<Renderer> Rend = nullptr;
     u64 FrameVersion = 0;
-    bool HasCompletedFrame = false;
+    u64 CompletedFrameVersion = 0;
+    u64 DrawingFrameVersion = 0;
+    FrameReadyCallback FrameReady = nullptr;
+    void* FrameReadyData = nullptr;
+    detail::SoftwareFrameProgress FrameProgress;
+    bool FrameCaptureActive = false;
 
     u16 VRAMCaptureBlockFlags[16];
 
@@ -875,6 +890,9 @@ protected:
     friend class melonDS::GPU;
 
     virtual bool GetSoftwareFrame(SoftwareFrame&) const noexcept { return false; }
+    // Queried after VBlank with all visible rows drawn. A renderer returning
+    // true must have both planes CPU-readable and leave them intact until swap.
+    virtual bool GetDrawingSoftwareFrame(SoftwareFrame&) const noexcept { return false; }
 
     melonDS::GPU& GPU;
 

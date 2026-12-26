@@ -17,6 +17,7 @@
 */
 
 #include "Config.h"
+#include "LatencyTrace.h"
 #include "NDS.h"
 #include "SPU.h"
 #include "Platform.h"
@@ -81,6 +82,7 @@ void EmuInstance::audioInit()
 
 void EmuInstance::audioDeInit()
 {
+    audioTraceActive.store(false, std::memory_order_relaxed);
     if (audioDevice) SDL_CloseAudioDevice(audioDevice);
     audioDevice = 0;
     micClose();
@@ -142,7 +144,9 @@ void EmuInstance::audioSync()
         SDL_LockMutex(audioSyncLock);
         while (nds->SPU.GetOutputSize() >= audioBufSize)
         {
+            LatencyTrace::Mark("audio.sync.wait.begin");
             int ret = SDL_CondWaitTimeout(audioSyncCond, audioSyncLock, 500);
+            LatencyTrace::Mark("audio.sync.wait.end", ret);
             if (ret == SDL_MUTEX_TIMEDOUT) break;
         }
         SDL_UnlockMutex(audioSyncLock);
@@ -151,7 +155,7 @@ void EmuInstance::audioSync()
 
 int EmuInstance::audioGetNumSamplesOut(int outlen)
 {
-    float f_len_in = outlen * (curFPS/targetFPS);
+    float f_len_in = outlen * (curFPS.load(std::memory_order_relaxed)/targetFPS);
     f_len_in += audioSampleFrac;
     int len_in = (int)floor(f_len_in);
     audioSampleFrac = f_len_in - len_in;
@@ -174,6 +178,9 @@ void EmuInstance::audioCallback(void* data, Uint8* stream, int len)
     int num_in = inst->nds->SPU.ReadOutput((s16*) stream, len_in);
     SDL_CondSignal(inst->audioSyncCond);
     SDL_UnlockMutex(inst->audioSyncLock);
+
+    if (num_in < len_in && LatencyTrace::Enabled() && inst->audioTraceActive.load(std::memory_order_relaxed))
+        LatencyTrace::Mark("audio.underrun", inst->instanceID, 0, len_in - num_in);
 
     if ((num_in < 1) || inst->audioMutedByWindowFocus || inst->audioMutedToggle || inst->audioMutedByFastForward)
     {
@@ -430,7 +437,7 @@ int EmuInstance::micReadInput(s16* data, int maxlength)
 
 int EmuInstance::micGetNumSamplesIn(int inlen)
 {
-    float f_len_out = (inlen * 47743.4659091 * (curFPS/60.0)) / (float)micFreq;
+    float f_len_out = (inlen * 47743.4659091 * (curFPS.load(std::memory_order_relaxed)/60.0)) / (float)micFreq;
     f_len_out += micSampleFrac;
     int len_out = (int)floor(f_len_out);
     micSampleFrac = f_len_out - len_out;
@@ -510,12 +517,17 @@ void EmuInstance::audioUpdateSettings()
 
 void EmuInstance::audioEnable()
 {
-    if (audioDevice) SDL_PauseAudioDevice(audioDevice, 0);
+    if (audioDevice)
+    {
+        audioTraceActive.store(true, std::memory_order_relaxed);
+        SDL_PauseAudioDevice(audioDevice, 0);
+    }
     if (micStarted) micOpen();
 }
 
 void EmuInstance::audioDisable()
 {
+    audioTraceActive.store(false, std::memory_order_relaxed);
     if (audioDevice) SDL_PauseAudioDevice(audioDevice, 1);
     if (micStarted) micClose();
 }

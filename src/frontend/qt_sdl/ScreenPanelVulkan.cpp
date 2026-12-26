@@ -46,6 +46,8 @@ ScreenPanelVulkan::ScreenPanelVulkan(MainWindow* parent) : ScreenPanel(parent)
 bool ScreenPanelVulkan::initialize(std::shared_ptr<VulkanPresenter::Device>& device)
 {
     presenter = std::make_unique<VulkanPresenter>(device, reinterpret_cast<void*>(winId()));
+    presenter->setTraceWindow(mainWindow->getWindowID());
+    deviceId = device.get();
     return presenter->valid();
 }
 
@@ -125,14 +127,28 @@ void ScreenPanelVulkan::refreshScene()
 
 void ScreenPanelVulkan::drawScreen()
 {
-    if (failed) return;
-    std::shared_ptr<const Scene> current;
+    presentFrame();
+}
+
+bool ScreenPanelVulkan::prepareFrame()
+{
+    if (failed) return false;
+    const auto result = presenter->prepareFrame();
+    if (result == VulkanPresenter::Result::Failed)
+        requestFallback();
+    return result == VulkanPresenter::Result::Presented;
+}
+
+bool ScreenPanelVulkan::buildLayers(VulkanPresenter::BatchItem& item, const SoftwareFrame* early)
+{
+    if (failed) return false;
 
     {
         QMutexLocker lock(&sceneMutex);
-        current = scene;
+        submittedScene = scene;
     }
-    if (!current) return;
+    const auto& current = submittedScene;
+    if (!current) return false;
 
     layers.clear();
     auto append = [&](const Overlay& overlay)
@@ -151,9 +167,10 @@ void ScreenPanelVulkan::drawScreen()
     {
         // The completed pair stays pinned by the core while paused. During
         // gameplay the presenter copies it before the next guest frame runs.
-        SoftwareFrame frame;
-        if (emuInstance->getNDS()->GPU.GetSoftwareFrame(frame))
+        SoftwareFrame completed;
+        if (early || emuInstance->getNDS()->GPU.GetSoftwareFrame(completed))
         {
+            const auto& frame = early ? *early : completed;
             LatencyTrace::Mark("vk.frame", frame.id);
             for (const auto& screen : current->screens)
             {
@@ -172,12 +189,60 @@ void ScreenPanelVulkan::drawScreen()
     for (const auto& overlay : current->messages)
         append(overlay);
 
-    finishPresent(presenter->present(current->width, current->height, layers.data(), layers.size()));
+    item = {presenter.get(), current->width, current->height, layers.data(), layers.size(), VulkanPresenter::Result::Skipped};
+    return true;
+}
+
+VulkanPresenter::Result ScreenPanelVulkan::presentFrame(const SoftwareFrame* early)
+{
+    VulkanPresenter::BatchItem item;
+    if (!buildLayers(item, early)) return VulkanPresenter::Result::Skipped;
+    const auto result = presenter->present(item.width, item.height, item.layers, item.count);
+    finishPresent(result);
+    return result;
+}
+
+void ScreenPanelVulkan::presentWindows(ScreenPanelVulkan** panels, size_t count)
+{
+    // During device-loss recovery an old panel may still be waiting for
+    // fallback. Never put images from two devices in the same queue call.
+    for (size_t i = 1; i < count; i++)
+    {
+        if (panels[i]->deviceId != panels[0]->deviceId)
+        {
+            for (size_t j = 0; j < count; j++) panels[j]->drawScreen();
+            return;
+        }
+    }
+
+    VulkanPresenter::BatchItem items[kMaxWindows];
+    size_t ready = 0;
+    for (size_t i = 0; i < count; i++)
+    {
+        if (panels[i]->buildLayers(items[ready], nullptr))
+            panels[ready++] = panels[i];
+    }
+    if (!ready) return;
+
+    if (ready == 1)
+    {
+        auto& item = items[0];
+        item.result = item.presenter->present(item.width, item.height, item.layers, item.count);
+    }
+    else
+    {
+        LatencyTrace::Mark("vk.batch.begin", ready);
+        VulkanPresenter::presentBatch(items, ready);
+        LatencyTrace::Mark("vk.batch.end", ready);
+    }
+    for (size_t i = 0; i < ready; i++)
+        panels[i]->finishPresent(items[i].result);
 }
 
 void ScreenPanelVulkan::finishPresent(VulkanPresenter::Result result)
 {
     layers.clear();
+    submittedScene.reset();
     if (LatencyTrace::Enabled())
     {
         const int window = mainWindow->getWindowID();
@@ -186,6 +251,7 @@ void ScreenPanelVulkan::finishPresent(VulkanPresenter::Result result)
         case VulkanPresenter::Result::Presented:
             if (!tracePresenterReported)
             {
+                LatencyTrace::Mark("vk.trace.window_ids", 1);
                 LatencyTrace::Mark("video.presenter.vulkan", window);
                 tracePresenterReported = true;
             }

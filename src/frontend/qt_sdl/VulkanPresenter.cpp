@@ -34,39 +34,41 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <cstddef>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <iterator>
 #include <string>
 #include <vector>
 
+#include "VulkanDeviceView.h"
 #include "VulkanPresenter.h"
 
 #include "LatencyTrace.h"
 #include "Platform.h"
+#include "xxhash/xxhash.h"
 
 #include "VulkanPresenter_vert.h"
 #include "VulkanPresenter_frag.h"
 
-using melonDS::Platform::Log;
-using melonDS::Platform::LogLevel;
+namespace Platform = melonDS::Platform;
+using Platform::Log;
+using Platform::LogLevel;
 namespace LatencyTrace = melonDS::LatencyTrace;
 
 namespace
 {
-
-// Frames submitted to the GPU but not finished yet. If this is exceeded, new
-// frames are skipped instead of waiting.
-constexpr size_t kFramesInFlight = 2;
 
 // Some errors can be temporary while the window is changing. Only give up once there was
 // no successful present for this long, and more than a few attempts were made.
 constexpr int kMaxFailures = 10;
 constexpr std::chrono::seconds kFailureTimeout {2};
 
-// Textures are kept for this many uses of their frame slot after they were last
-// needed. The OSD changes size all the time.
+// Textures are kept for this many frames after they were last needed. The OSD changes size
+// all the time.
 constexpr int kMaxTextureAge = 60;
 
 // Replaced swapchains which may still be in use by the display. No new ones are created
@@ -80,6 +82,14 @@ constexpr size_t kMaxPresentFences = 32;
 // How long to wait for the GPU and the display when closing a presenter. Anything which is
 // still in use after that is not destroyed, but handed over to the device.
 constexpr uint64_t kTeardownTimeout = 500'000'000; // ns
+
+// Anything larger than this is not a plausible pipeline cache.
+constexpr uint64_t kMaxPipelineCacheSize = 256 * 1024 * 1024;
+
+// The GPU time of each frame in nanoseconds, by window. The value is taken by the time, and
+// labels have to be static.
+constexpr const char* kGpuTimeLabels[] =
+    {"vk_gpu_ns.window0", "vk_gpu_ns.window1", "vk_gpu_ns.window2", "vk_gpu_ns.window3"};
 
 #define VULKAN_INSTANCE_FUNCTIONS(X) \
     X(vkCreateDevice) \
@@ -116,8 +126,10 @@ constexpr uint64_t kTeardownTimeout = 500'000'000; // ns
     X(vkCmdEndRendering) \
     X(vkCmdPipelineBarrier2) \
     X(vkCmdPushConstants) \
+    X(vkCmdResetQueryPool) \
     X(vkCmdSetScissor) \
     X(vkCmdSetViewport) \
+    X(vkCmdWriteTimestamp2) \
     X(vkCreateBuffer) \
     X(vkCreateCommandPool) \
     X(vkCreateDescriptorPool) \
@@ -126,7 +138,9 @@ constexpr uint64_t kTeardownTimeout = 500'000'000; // ns
     X(vkCreateGraphicsPipelines) \
     X(vkCreateImage) \
     X(vkCreateImageView) \
+    X(vkCreatePipelineCache) \
     X(vkCreatePipelineLayout) \
+    X(vkCreateQueryPool) \
     X(vkCreateSampler) \
     X(vkCreateSemaphore) \
     X(vkCreateShaderModule) \
@@ -140,7 +154,9 @@ constexpr uint64_t kTeardownTimeout = 500'000'000; // ns
     X(vkDestroyImage) \
     X(vkDestroyImageView) \
     X(vkDestroyPipeline) \
+    X(vkDestroyPipelineCache) \
     X(vkDestroyPipelineLayout) \
+    X(vkDestroyQueryPool) \
     X(vkDestroySampler) \
     X(vkDestroySemaphore) \
     X(vkDestroyShaderModule) \
@@ -151,12 +167,13 @@ constexpr uint64_t kTeardownTimeout = 500'000'000; // ns
     X(vkGetDeviceQueue) \
     X(vkGetFenceStatus) \
     X(vkGetImageMemoryRequirements) \
+    X(vkGetPipelineCacheData) \
+    X(vkGetQueryPoolResults) \
     X(vkGetSemaphoreCounterValue) \
     X(vkGetSwapchainImagesKHR) \
     X(vkMapMemory) \
     X(vkQueuePresentKHR) \
     X(vkQueueSubmit2) \
-    X(vkQueueWaitIdle) \
     X(vkResetCommandPool) \
     X(vkResetFences) \
     X(vkUpdateDescriptorSets) \
@@ -204,6 +221,20 @@ const Loader& GetLoader()
     static const Loader loader;
     return loader;
 }
+
+// Precedes the data in the pipeline cache file. Drivers are supposed to reject data which they
+// can't use, but they don't have to notice if it's damaged.
+struct PipelineCacheHeader
+{
+    // These have to match exactly.
+    char magic[8] = {'M', 'E', 'L', 'O', 'N', 'V', 'K', 'C'};
+    uint32_t version = 1;
+    uint32_t vendorID = 0, deviceID = 0, driverVersion = 0;
+    uint8_t uuid[VK_UUID_SIZE] = {};
+
+    uint64_t size = 0, hash = 0;
+};
+static_assert(sizeof(PipelineCacheHeader) == 56, "this is a file format, there can't be any padding");
 
 // Must match the shaders
 struct PushConstants
@@ -279,6 +310,19 @@ VkResult Enumerate(std::vector<T>& out, F&& func)
     return res;
 }
 
+bool IsOutOfMemory(VkResult res)
+{
+    return res == VK_ERROR_OUT_OF_HOST_MEMORY || res == VK_ERROR_OUT_OF_DEVICE_MEMORY;
+}
+
+std::wstring ToWide(const std::string& str)
+{
+    int length = MultiByteToWideChar(CP_UTF8, 0, str.data(), int(str.size()), nullptr, 0);
+    std::wstring out(size_t(length), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, str.data(), int(str.size()), out.data(), length);
+    return out;
+}
+
 // Unless specified otherwise, the output of a failed Vulkan call is undefined. This makes
 // sure that cleaning up after it is safe.
 template<typename T>
@@ -347,7 +391,15 @@ struct VulkanPresenter::Device
 
     VkDevice device = VK_NULL_HANDLE;
     uint32_t queueFamily = 0;
+    VkQueueFamilyProperties queueProperties {};
     VkQueue queue = VK_NULL_HANDLE;
+
+    // Nanoseconds per tick
+    float timestampPeriod = 0.f;
+
+    // Not needed for presenting. Compilers make use of it when targeting Vulkan 1.3, for
+    // compute shaders in particular.
+    bool hasMaintenance4 = false;
 
     // VK_KHR_swapchain_maintenance1 or the EXT version of it. Without this there is no
     // direct way to tell when a present is done with its semaphore.
@@ -364,6 +416,22 @@ struct VulkanPresenter::Device
 
     // One entry per swapchain format, which is nearly always a single one.
     std::vector<Pipelines> pipelines;
+
+    // Null if it couldn't be created, everything works without it.
+    VkPipelineCache pipelineCache = VK_NULL_HANDLE;
+    PipelineCacheHeader pipelineCacheHeader;
+    std::string pipelineCachePath;
+
+    // Display the windows one after the other instead of all at once, for comparisons.
+    bool serialPresents = false;
+
+    // Only used during presentBatch(), these are here to avoid allocating every frame.
+    std::vector<BatchItem*> submitted, deferred;
+    std::vector<VkSemaphore> presentSemaphores;
+    std::vector<VkSwapchainKHR> presentSwapchains;
+    std::vector<uint32_t> presentImages;
+    std::vector<VkFence> presentFences;
+    std::vector<VkResult> presentResults;
 
 #define X(name) PFN_##name name = nullptr;
     VULKAN_INSTANCE_FUNCTIONS(X)
@@ -385,7 +453,11 @@ struct VulkanPresenter::Device
     bool createDevice(VkSurfaceKHR surface);
 
     // Returns the queue family to use, or -1 if the device isn't suitable.
-    int findQueueFamily(VkPhysicalDevice candidate, VkSurfaceKHR surface);
+    int findQueueFamily(VkPhysicalDevice candidate, VkSurfaceKHR surface, VkQueueFamilyProperties& familyProperties);
+
+    void createPipelineCache(const VkPhysicalDeviceProperties& properties);
+    std::vector<uint8_t> loadPipelineCache() const;
+    void savePipelineCache() const;
 
     // Returns null on failure.
     const Pipelines* getPipelines(VkFormat format);
@@ -522,7 +594,8 @@ bool VulkanPresenter::Device::createInstance()
     return true;
 }
 
-int VulkanPresenter::Device::findQueueFamily(VkPhysicalDevice candidate, VkSurfaceKHR surface)
+int VulkanPresenter::Device::findQueueFamily(VkPhysicalDevice candidate, VkSurfaceKHR surface,
+    VkQueueFamilyProperties& familyProperties)
 {
     VkPhysicalDeviceProperties properties;
     vkGetPhysicalDeviceProperties(candidate, &properties);
@@ -556,15 +629,21 @@ int VulkanPresenter::Device::findQueueFamily(VkPhysicalDevice candidate, VkSurfa
         return VK_SUCCESS;
     });
 
-    // Any device with graphics support has a family with both graphics and compute.
-    constexpr VkQueueFlags flags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
-    for (uint32_t i = 0; i < families.size(); i++)
+    // Compute is only needed by renderers which share the device. Any device with graphics
+    // support has a family with both, but nothing guarantees that it can present.
+    for (VkQueueFlags flags : {VkQueueFlags(VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT), VkQueueFlags(VK_QUEUE_GRAPHICS_BIT)})
     {
-        VkBool32 supported = VK_FALSE;
-        if ((families[i].queueFlags & flags) == flags
-            && vkGetPhysicalDeviceSurfaceSupportKHR(candidate, i, surface, &supported) == VK_SUCCESS
-            && supported)
-            return int(i);
+        for (uint32_t i = 0; i < families.size(); i++)
+        {
+            VkBool32 supported = VK_FALSE;
+            if ((families[i].queueFlags & flags) == flags
+                && vkGetPhysicalDeviceSurfaceSupportKHR(candidate, i, surface, &supported) == VK_SUCCESS
+                && supported)
+            {
+                familyProperties = families[i];
+                return int(i);
+            }
+        }
     }
 
     return -1;
@@ -581,7 +660,8 @@ bool VulkanPresenter::Device::createDevice(VkSurfaceKHR surface)
     int bestScore = -1;
     for (VkPhysicalDevice candidate : candidates)
     {
-        int family = findQueueFamily(candidate, surface);
+        VkQueueFamilyProperties familyProperties {};
+        int family = findQueueFamily(candidate, surface, familyProperties);
         if (family < 0)
             continue;
 
@@ -602,6 +682,7 @@ bool VulkanPresenter::Device::createDevice(VkSurfaceKHR surface)
             bestScore = score;
             physicalDevice = candidate;
             queueFamily = uint32_t(family);
+            queueProperties = familyProperties;
         }
     }
 
@@ -617,6 +698,7 @@ bool VulkanPresenter::Device::createDevice(VkSurfaceKHR surface)
     vkGetPhysicalDeviceProperties2(physicalDevice, &properties);
     vkGetPhysicalDeviceMemoryProperties(physicalDevice, &memoryProperties);
     maxTextureSize = properties.properties.limits.maxImageDimension2D;
+    timestampPeriod = properties.properties.limits.timestampPeriod;
 
     std::vector<VkExtensionProperties> available;
     Enumerate(available, [&](uint32_t* count, VkExtensionProperties* out)
@@ -641,10 +723,17 @@ bool VulkanPresenter::Device::createDevice(VkSurfaceKHR surface)
             extensions.push_back(maintenance);
     }
 
+    // Vulkan 1.3 requires this, so it should always be there.
+    VkPhysicalDeviceVulkan13Features supported13 {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+    VkPhysicalDeviceFeatures2 supported {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &supported13};
+    vkGetPhysicalDeviceFeatures2(physicalDevice, &supported);
+    hasMaintenance4 = supported13.maintenance4;
+
     VkPhysicalDeviceVulkan13Features features13 {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
     features13.pNext = hasPresentFences ? &maintenanceFeatures : nullptr;
     features13.synchronization2 = VK_TRUE;
     features13.dynamicRendering = VK_TRUE;
+    features13.maintenance4 = hasMaintenance4;
     VkPhysicalDeviceVulkan12Features features12 {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &features13};
     features12.timelineSemaphore = VK_TRUE;
 
@@ -689,6 +778,11 @@ bool VulkanPresenter::Device::createDevice(VkSurfaceKHR surface)
         VK_API_VERSION_MAJOR(version), VK_API_VERSION_MINOR(version), VK_API_VERSION_PATCH(version),
         queueFamily, hasPresentFences ? maintenance : "no");
 
+    const char* serial = getenv("MELONDS_VULKAN_SERIAL_PRESENT");
+    serialPresents = serial && serial[0] && strcmp(serial, "0");
+
+    createPipelineCache(properties.properties);
+
     VkSamplerCreateInfo samplerInfo {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
     samplerInfo.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     samplerInfo.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
@@ -730,6 +824,125 @@ bool VulkanPresenter::Device::createDevice(VkSurfaceKHR surface)
     shaderInfo.codeSize = sizeof(kVulkanPresenterFrag);
     shaderInfo.pCode = kVulkanPresenterFrag;
     return check(Created(vkCreateShaderModule(device, &shaderInfo, nullptr, &fragmentShader), fragmentShader), "vkCreateShaderModule");
+}
+
+void VulkanPresenter::Device::createPipelineCache(const VkPhysicalDeviceProperties& properties)
+{
+    PipelineCacheHeader& header = pipelineCacheHeader;
+    header.vendorID = properties.vendorID;
+    header.deviceID = properties.deviceID;
+    header.driverVersion = properties.driverVersion;
+    memcpy(header.uuid, properties.pipelineCacheUUID, sizeof(header.uuid));
+
+    // The driver isn't part of the name, so that updating it replaces the old file.
+    char name[64];
+    snprintf(name, sizeof(name), "vulkan-pipelines-%04x-%04x.bin", header.vendorID, header.deviceID);
+    pipelineCachePath = Platform::GetLocalFilePath(name);
+
+    std::vector<uint8_t> data = loadPipelineCache();
+    VkPipelineCacheCreateInfo info {VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+    info.initialDataSize = data.size();
+    info.pInitialData = data.data();
+    VkResult res = Created(vkCreatePipelineCache(device, &info, nullptr, &pipelineCache), pipelineCache);
+    if (res == VK_SUCCESS && !data.empty())
+    {
+        header.size = data.size();
+        header.hash = XXH3_64bits(data.data(), data.size());
+    }
+    else if (res != VK_SUCCESS && !data.empty())
+    {
+        info.initialDataSize = 0;
+        info.pInitialData = nullptr;
+        res = Created(vkCreatePipelineCache(device, &info, nullptr, &pipelineCache), pipelineCache);
+    }
+
+    if (res != VK_SUCCESS)
+        Log(LogLevel::Warn, "Vulkan: continuing without a pipeline cache: %s (%d)\n", ResultName(res), int(res));
+    else
+        Log(LogLevel::Info, "Vulkan: loaded %u bytes of cached pipelines\n", unsigned(header.size));
+}
+
+// Returns nothing if there is no file, or if it's damaged or from another device or driver.
+std::vector<uint8_t> VulkanPresenter::Device::loadPipelineCache() const
+{
+    if (!Platform::FileExists(pipelineCachePath))
+        return {};
+    Platform::FileHandle* file = Platform::OpenFile(pipelineCachePath, Platform::FileMode::Read);
+    if (!file)
+        return {};
+
+    const PipelineCacheHeader& expected = pipelineCacheHeader;
+    PipelineCacheHeader header;
+    std::vector<uint8_t> data;
+
+    uint64_t length = Platform::FileLength(file);
+    bool valid = length > sizeof(header) && length <= sizeof(header) + kMaxPipelineCacheSize
+        && Platform::FileRead(&header, sizeof(header), 1, file) == 1
+        && !memcmp(&header, &expected, offsetof(PipelineCacheHeader, size))
+        && header.size == length - sizeof(header);
+    if (valid)
+    {
+        data.resize(size_t(header.size));
+        valid = Platform::FileRead(data.data(), 1, data.size(), file) == data.size()
+            && XXH3_64bits(data.data(), data.size()) == header.hash;
+    }
+    Platform::CloseFile(file);
+
+    // Vulkan's own header has to fit as well.
+    VkPipelineCacheHeaderVersionOne vulkanHeader {};
+    if (valid && data.size() >= sizeof(vulkanHeader))
+        memcpy(&vulkanHeader, data.data(), sizeof(vulkanHeader));
+    valid = valid && vulkanHeader.headerSize >= sizeof(vulkanHeader) && vulkanHeader.headerSize <= data.size()
+        && vulkanHeader.headerVersion == VK_PIPELINE_CACHE_HEADER_VERSION_ONE
+        && vulkanHeader.vendorID == expected.vendorID && vulkanHeader.deviceID == expected.deviceID
+        && !memcmp(vulkanHeader.pipelineCacheUUID, expected.uuid, sizeof(expected.uuid));
+
+    if (!valid)
+    {
+        Log(LogLevel::Info, "Vulkan: ignoring the pipeline cache, it's damaged or from another driver\n");
+        return {};
+    }
+    return data;
+}
+
+void VulkanPresenter::Device::savePipelineCache() const
+{
+    size_t size = 0;
+    if (!pipelineCache || lost || vkGetPipelineCacheData(device, pipelineCache, &size, nullptr) != VK_SUCCESS
+        || !size || size > kMaxPipelineCacheSize)
+        return;
+
+    std::vector<uint8_t> data(size);
+    if (vkGetPipelineCacheData(device, pipelineCache, &size, data.data()) != VK_SUCCESS || !size)
+        return;
+    data.resize(size);
+
+    PipelineCacheHeader header = pipelineCacheHeader;
+    header.size = size;
+    header.hash = XXH3_64bits(data.data(), size);
+    if (header.size == pipelineCacheHeader.size && header.hash == pipelineCacheHeader.hash)
+        return; // nothing was added
+
+    // Other instances may be reading or writing this file, or this one might get killed. So
+    // write a separate file, and only replace the old one once it's complete.
+    static std::atomic<unsigned> counter {0};
+    std::string path = pipelineCachePath + "." + std::to_string(GetCurrentProcessId())
+        + "-" + std::to_string(counter++) + ".tmp";
+    Platform::FileHandle* file = Platform::OpenFile(path, Platform::FileMode::Write);
+    if (!file)
+        return; // this already logs the error
+
+    bool written = Platform::FileWrite(&header, sizeof(header), 1, file) == 1
+        && Platform::FileWrite(data.data(), 1, size, file) == size
+        && Platform::FileFlush(file);
+    Platform::CloseFile(file);
+
+    std::wstring source = ToWide(path);
+    if (!written || !MoveFileExW(source.c_str(), ToWide(pipelineCachePath).c_str(), MOVEFILE_REPLACE_EXISTING))
+    {
+        Log(LogLevel::Warn, "Vulkan: failed to save the pipeline cache\n");
+        DeleteFileW(source.c_str());
+    }
 }
 
 const VulkanPresenter::Device::Pipelines* VulkanPresenter::Device::getPipelines(VkFormat format)
@@ -822,7 +1035,7 @@ VkPipeline VulkanPresenter::Device::createPipeline(VkFormat format, bool blended
     info.layout = pipelineLayout;
 
     VkPipeline pipeline = VK_NULL_HANDLE;
-    if (!check(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline), "vkCreateGraphicsPipelines"))
+    if (!check(vkCreateGraphicsPipelines(device, pipelineCache, 1, &info, nullptr, &pipeline), "vkCreateGraphicsPipelines"))
         return VK_NULL_HANDLE;
     return pipeline;
 }
@@ -852,6 +1065,9 @@ struct VulkanPresenter::Impl
         Ok,
         Retry,
         Failed,
+
+        // Would take too long while another window is waiting to be displayed.
+        Deferred,
     };
 
     struct Texture
@@ -863,15 +1079,18 @@ struct VulkanPresenter::Impl
         VkDescriptorPool descriptorPool = VK_NULL_HANDLE;
         VkDescriptorSet descriptorSet = VK_NULL_HANDLE;
 
-        // Uses of the frame slot since this was last needed.
+        // Frames since this was last needed.
         int age = 0;
     };
 
-    // Everything used by one submission. Can be reused once the timeline semaphore
-    // has reached the slot's value.
+    // Everything used by one submission. There is only one of these, so that no more than one
+    // frame can be queued up. It can be reused once the timeline semaphore has reached its value.
     struct FrameSlot
     {
+        // Set until it's known that the GPU is done with this.
+        bool inFlight = false;
         uint64_t value = 0;
+
         VkCommandPool commandPool = VK_NULL_HANDLE;
         VkCommandBuffer commandBuffer = VK_NULL_HANDLE;
         VkSemaphore acquired = VK_NULL_HANDLE;
@@ -882,6 +1101,11 @@ struct VulkanPresenter::Impl
         uint8_t* stagingData = nullptr;
 
         std::vector<Texture> textures;
+
+        // Only used if tracing is enabled. The label is set if this frame is being timed.
+        VkQueryPool queryPool = VK_NULL_HANDLE;
+        const char* timeLabel = nullptr;
+        LatencyTrace::FrameId traceFrame = 0;
     };
 
     struct SwapchainImage
@@ -910,6 +1134,7 @@ struct VulkanPresenter::Impl
         // These are set when it's retired. The surface only if it was lost, in which case
         // it's destroyed along with the last swapchain that was created for it.
         uint64_t lastValue = 0;
+        bool marked = false; // see markRetiredSwapchains()
         VkSurfaceKHR surface = VK_NULL_HANDLE;
     };
 
@@ -958,10 +1183,16 @@ struct VulkanPresenter::Impl
 
     VkSemaphore timeline = VK_NULL_HANDLE;
     uint64_t lastValue = 0;
-    FrameSlot slots[kFramesInFlight];
-    size_t currentSlot = 0;
+    FrameSlot slot;
 
-    // Only used during present(), these are here to avoid allocating every frame.
+    // Set by submitFrame() for queuePresents().
+    uint32_t imageIndex = 0;
+    size_t fenceIndex = 0;
+
+    // Identifies the window in the latency trace.
+    int traceWindow = 0;
+
+    // Only used during submitFrame(), these are here to avoid allocating every frame.
     std::vector<Upload> uploads;
     std::vector<Draw> draws;
     std::vector<VkImageMemoryBarrier2> barriers;
@@ -973,16 +1204,20 @@ struct VulkanPresenter::Impl
     bool release(uint64_t timeout);
     static void close(std::unique_ptr<Impl>& impl);
 
+    // Permanent, unlike the other two
     Status fail(VkResult res, const char* what);
-    Status failAcquired(FrameSlot& slot, VkResult res, const char* what);
-    bool consumeAbandonedAcquire();
     Status retry(VkResult res, const char* what);
+    Status retryAcquired(VkResult res, const char* what);
+
+    bool submitEmpty(VkSemaphore wait);
+    bool consumeAbandonedAcquire();
 
     VkResult createSurface();
     bool chooseFormat(VkSurfaceFormatKHR& format, VkResult& res);
     Status prepareSwapchain();
     VkResult createSwapchainImages(VkFormat format);
     void retireSwapchain();
+    void markRetiredSwapchains();
     bool destroyRetiredSwapchains(uint64_t timeout);
     bool isFinished(uint64_t value, uint64_t timeout);
     bool isUnused(const Swapchain& entry, uint64_t timeout);
@@ -990,12 +1225,30 @@ struct VulkanPresenter::Impl
 
     VkResult createTexture(uint32_t width, uint32_t height, Texture& texture);
     void destroyTexture(Texture& texture);
-    VkResult reserveStaging(FrameSlot& slot, VkDeviceSize size);
-    void destroyStaging(FrameSlot& slot);
-    VkResult upload(FrameSlot& slot, const Layer* layers, size_t count);
+    VkResult reserveStaging(VkDeviceSize size);
+    void destroyStaging();
+    VkResult upload(const Layer* layers, size_t count, bool allowCreating);
 
-    VkResult record(FrameSlot& slot, const SwapchainImage& target);
-    Result present(uint32_t width, uint32_t height, const Layer* layers, size_t count);
+    void beginTiming();
+    void readTiming();
+
+    VkResult record(const SwapchainImage& target);
+
+    // Checks if the previous frame is finished, and makes the slot available if so.
+    Status reclaimFrame();
+    Status prepareFrame();
+
+    // Does everything up to submitting the frame. After Ok, it has to be displayed with
+    // queuePresents(). Only returns Deferred if hurry is set.
+    Status submitFrame(const BatchItem& item, bool hurry);
+    static void queuePresents(Device& d, BatchItem* const* items, size_t count);
+    Status finishPresent(VkResult res);
+
+    // Destroys what is no longer in use. This can take a while, so it's best done when
+    // nothing is waiting to be displayed.
+    void collectGarbage();
+
+    static Result toResult(Status status);
 };
 
 bool VulkanPresenter::Impl::init()
@@ -1034,25 +1287,22 @@ bool VulkanPresenter::Impl::init()
     if (!d.check(Created(d.vkCreateSemaphore(d.device, &timelineInfo, nullptr, &timeline), timeline), "vkCreateSemaphore"))
         return false;
 
-    for (FrameSlot& slot : slots)
-    {
-        VkCommandPoolCreateInfo poolInfo {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
-        poolInfo.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
-        poolInfo.queueFamilyIndex = d.queueFamily;
-        if (!d.check(Created(d.vkCreateCommandPool(d.device, &poolInfo, nullptr, &slot.commandPool), slot.commandPool), "vkCreateCommandPool"))
-            return false;
+    VkCommandPoolCreateInfo poolInfo {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+    poolInfo.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
+    poolInfo.queueFamilyIndex = d.queueFamily;
+    if (!d.check(Created(d.vkCreateCommandPool(d.device, &poolInfo, nullptr, &slot.commandPool), slot.commandPool), "vkCreateCommandPool"))
+        return false;
 
-        VkCommandBufferAllocateInfo bufferInfo {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
-        bufferInfo.commandPool = slot.commandPool;
-        bufferInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-        bufferInfo.commandBufferCount = 1;
-        if (!d.check(d.vkAllocateCommandBuffers(d.device, &bufferInfo, &slot.commandBuffer), "vkAllocateCommandBuffers"))
-            return false;
+    VkCommandBufferAllocateInfo bufferInfo {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    bufferInfo.commandPool = slot.commandPool;
+    bufferInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    bufferInfo.commandBufferCount = 1;
+    if (!d.check(d.vkAllocateCommandBuffers(d.device, &bufferInfo, &slot.commandBuffer), "vkAllocateCommandBuffers"))
+        return false;
 
-        VkSemaphoreCreateInfo semaphoreInfo {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
-        if (!d.check(Created(d.vkCreateSemaphore(d.device, &semaphoreInfo, nullptr, &slot.acquired), slot.acquired), "vkCreateSemaphore"))
-            return false;
-    }
+    VkSemaphoreCreateInfo semaphoreInfo {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+    if (!d.check(Created(d.vkCreateSemaphore(d.device, &semaphoreInfo, nullptr, &slot.acquired), slot.acquired), "vkCreateSemaphore"))
+        return false;
 
     return true;
 }
@@ -1073,15 +1323,13 @@ bool VulkanPresenter::Impl::release(uint64_t timeout)
         if (!destroyRetiredSwapchains(timeout))
             return false;
 
-        for (FrameSlot& slot : slots)
-        {
-            for (Texture& texture : slot.textures)
-                destroyTexture(texture);
-            destroyStaging(slot);
-            d.vkDestroySemaphore(d.device, slot.acquired, nullptr);
-            d.vkDestroyCommandPool(d.device, slot.commandPool, nullptr);
-            slot = FrameSlot();
-        }
+        for (Texture& texture : slot.textures)
+            destroyTexture(texture);
+        destroyStaging();
+        d.vkDestroyQueryPool(d.device, slot.queryPool, nullptr);
+        d.vkDestroySemaphore(d.device, slot.acquired, nullptr);
+        d.vkDestroyCommandPool(d.device, slot.commandPool, nullptr);
+        slot = FrameSlot();
 
         d.vkDestroySemaphore(d.device, timeline, nullptr);
         timeline = VK_NULL_HANDLE;
@@ -1116,50 +1364,7 @@ VulkanPresenter::Impl::Status VulkanPresenter::Impl::fail(VkResult res, const ch
     return Status::Failed;
 }
 
-// For errors after acquiring an image, but before its semaphore is waited on.
-VulkanPresenter::Impl::Status VulkanPresenter::Impl::failAcquired(FrameSlot& slot, VkResult res, const char* what)
-{
-    Status status = fail(res, what);
-    abandonedAcquire = slot.acquired;
-    consumeAbandonedAcquire(); // if this fails too, release() tries it again
-    return status;
-}
-
-// The semaphore will be signaled at some point, and can't be destroyed before that. Wait for
-// it with an empty submission, so that the timeline tells when that has happened. Returns
-// whether there's nothing left to do.
-bool VulkanPresenter::Impl::consumeAbandonedAcquire()
-{
-    if (!abandonedAcquire || device->lost)
-        return true;
-
-    VkSemaphoreSubmitInfo waitInfo {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
-    waitInfo.semaphore = abandonedAcquire;
-    waitInfo.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-
-    VkSemaphoreSubmitInfo signalInfo {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
-    signalInfo.semaphore = timeline;
-    signalInfo.value = lastValue + 1;
-    signalInfo.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-
-    VkSubmitInfo2 submitInfo {VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
-    submitInfo.waitSemaphoreInfoCount = 1;
-    submitInfo.pWaitSemaphoreInfos = &waitInfo;
-    submitInfo.signalSemaphoreInfoCount = 1;
-    submitInfo.pSignalSemaphoreInfos = &signalInfo;
-
-    VkResult res = device->vkQueueSubmit2(device->queue, 1, &submitInfo, VK_NULL_HANDLE);
-    if (res == VK_ERROR_DEVICE_LOST)
-        device->lost = true;
-    else if (res != VK_SUCCESS)
-        return false;
-    else
-        lastValue++;
-
-    abandonedAcquire = VK_NULL_HANDLE;
-    return true;
-}
-
+// For errors which might go away, like when the window is changing or memory is low.
 VulkanPresenter::Impl::Status VulkanPresenter::Impl::retry(VkResult res, const char* what)
 {
     auto now = std::chrono::steady_clock::now();
@@ -1172,10 +1377,69 @@ VulkanPresenter::Impl::Status VulkanPresenter::Impl::retry(VkResult res, const c
     if (res == VK_ERROR_DEVICE_LOST || (failures > kMaxFailures && now - firstFailure > kFailureTimeout))
         return fail(res, what);
 
+    // Running out of memory doesn't change anything about the swapchain.
     if (res == VK_ERROR_SURFACE_LOST_KHR)
         surfaceLost = true;
-    swapchainInvalid = true;
+    if (!IsOutOfMemory(res))
+        swapchainInvalid = true;
     return Status::Retry;
+}
+
+// For errors after acquiring an image. There is no way to give it back without presenting it,
+// so the swapchain has to be replaced.
+VulkanPresenter::Impl::Status VulkanPresenter::Impl::retryAcquired(VkResult res, const char* what)
+{
+    if (!slot.inFlight)
+    {
+        // The frame wasn't submitted, so nothing waits for the acquire either.
+        abandonedAcquire = slot.acquired;
+        slot.timeLabel = nullptr;
+    }
+    swapchainInvalid = true;
+    return retry(res, what);
+}
+
+// Submits nothing, but signals the next value of the timeline after everything before it.
+// Returns false if it has to be tried again later.
+bool VulkanPresenter::Impl::submitEmpty(VkSemaphore wait)
+{
+    VkSemaphoreSubmitInfo waitInfo {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
+    waitInfo.semaphore = wait;
+    waitInfo.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+
+    VkSemaphoreSubmitInfo signalInfo {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
+    signalInfo.semaphore = timeline;
+    signalInfo.value = lastValue + 1;
+    signalInfo.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+
+    VkSubmitInfo2 submitInfo {VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
+    submitInfo.waitSemaphoreInfoCount = wait ? 1 : 0;
+    submitInfo.pWaitSemaphoreInfos = &waitInfo;
+    submitInfo.signalSemaphoreInfoCount = 1;
+    submitInfo.pSignalSemaphoreInfos = &signalInfo;
+
+    VkResult res = device->vkQueueSubmit2(device->queue, 1, &submitInfo, VK_NULL_HANDLE);
+    if (res == VK_SUCCESS)
+        lastValue++;
+    else if (res == VK_ERROR_DEVICE_LOST)
+        device->lost = true;
+    return res == VK_SUCCESS || device->lost;
+}
+
+// The semaphore will be signaled at some point, and can't be used or destroyed before that. Wait
+// for it with an empty submission, so that the timeline tells when that has happened. Returns
+// whether there's nothing left to do.
+bool VulkanPresenter::Impl::consumeAbandonedAcquire()
+{
+    if (!abandonedAcquire || device->lost)
+        return true;
+    if (!submitEmpty(abandonedAcquire))
+        return false;
+
+    abandonedAcquire = VK_NULL_HANDLE;
+    slot.inFlight = true;
+    slot.value = lastValue;
+    return true;
 }
 
 VkResult VulkanPresenter::Impl::createSurface()
@@ -1244,8 +1508,6 @@ VulkanPresenter::Impl::Status VulkanPresenter::Impl::prepareSwapchain()
         surfaceLost = false;
     }
 
-    destroyRetiredSwapchains(0);
-
     if (swapchain.handle && !swapchainInvalid && !checkExtent)
         return Status::Ok;
 
@@ -1270,7 +1532,10 @@ VulkanPresenter::Impl::Status VulkanPresenter::Impl::prepareSwapchain()
     if (swapchain.handle && !swapchainInvalid
         && extent.width == swapchainInfo.imageExtent.width && extent.height == swapchainInfo.imageExtent.height)
         return Status::Ok;
+    swapchainInvalid = true; // until everything below has succeeded
 
+    if (retiredSwapchains.size() >= kMaxRetiredSwapchains)
+        destroyRetiredSwapchains(0);
     if (retiredSwapchains.size() >= kMaxRetiredSwapchains)
         return retry(VK_TIMEOUT, "waiting for replaced swapchains");
 
@@ -1336,7 +1601,7 @@ VulkanPresenter::Impl::Status VulkanPresenter::Impl::prepareSwapchain()
 
     res = createSwapchainImages(format.format);
     if (res != VK_SUCCESS)
-        return fail(res, "setting up the swapchain images");
+        return retry(res, "setting up the swapchain images");
 
     // Don't log every step while the window is being resized.
     if (!swapchainInfo.surface || info.presentMode != swapchainInfo.presentMode
@@ -1405,10 +1670,32 @@ void VulkanPresenter::Impl::retireSwapchain()
     swapchain = Swapchain();
 }
 
+// Without present fences, Vulkan has no direct way to tell when a present is done with its
+// semaphore. The established alternative is vkQueueWaitIdle, which is defined as waiting for a
+// fence signaled by the last submission. An empty submission after the last present is
+// equivalent to that, but can be polled and doesn't wait for any later work of the renderer.
+void VulkanPresenter::Impl::markRetiredSwapchains()
+{
+    if (device->hasPresentFences || device->lost || retiredSwapchains.empty() || retiredSwapchains.back().marked)
+        return;
+    if (!submitEmpty(VK_NULL_HANDLE))
+        return; // they stay around until this has worked
+
+    for (Swapchain& entry : retiredSwapchains)
+    {
+        if (!entry.marked)
+        {
+            entry.marked = true;
+            entry.lastValue = lastValue;
+        }
+    }
+}
+
 // Returns whether all of them were destroyed.
 bool VulkanPresenter::Impl::destroyRetiredSwapchains(uint64_t timeout)
 {
     Device& d = *device;
+    markRetiredSwapchains();
 
     while (!retiredSwapchains.empty() && isUnused(retiredSwapchains.front(), timeout))
     {
@@ -1457,27 +1744,19 @@ bool VulkanPresenter::Impl::isUnused(const Swapchain& entry, uint64_t timeout)
         return false;
     if (d.lost)
         return true;
+    if (!d.hasPresentFences)
+        return entry.marked;
 
-    VkResult res = VK_SUCCESS;
-    if (d.hasPresentFences)
+    std::vector<VkFence> pending;
+    for (const PresentFence& fence : entry.fences)
     {
-        std::vector<VkFence> pending;
-        for (const PresentFence& fence : entry.fences)
-        {
-            if (fence.pending)
-                pending.push_back(fence.fence);
-        }
-        if (!pending.empty())
-            res = d.vkWaitForFences(d.device, uint32_t(pending.size()), pending.data(), VK_TRUE, timeout);
+        if (fence.pending)
+            pending.push_back(fence.fence);
     }
-    else
-    {
-        // Without the extension, Vulkan has no direct way to tell when a present is done
-        // with its semaphore. This is the established alternative. The submission has
-        // already finished, so this has little left to wait for.
-        res = d.vkQueueWaitIdle(d.queue);
-    }
+    if (pending.empty())
+        return true;
 
+    VkResult res = d.vkWaitForFences(d.device, uint32_t(pending.size()), pending.data(), VK_TRUE, timeout);
     if (res == VK_ERROR_DEVICE_LOST)
         d.lost = true;
     return res == VK_SUCCESS || d.lost;
@@ -1595,13 +1874,13 @@ void VulkanPresenter::Impl::destroyTexture(Texture& texture)
     texture = Texture();
 }
 
-VkResult VulkanPresenter::Impl::reserveStaging(FrameSlot& slot, VkDeviceSize size)
+VkResult VulkanPresenter::Impl::reserveStaging(VkDeviceSize size)
 {
     if (size <= slot.stagingSize)
         return VK_SUCCESS;
 
     Device& d = *device;
-    destroyStaging(slot);
+    destroyStaging();
 
     VkBufferCreateInfo info {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     info.size = std::max<VkDeviceSize>(size, 1024 * 1024);
@@ -1631,7 +1910,7 @@ VkResult VulkanPresenter::Impl::reserveStaging(FrameSlot& slot, VkDeviceSize siz
     return VK_SUCCESS;
 }
 
-void VulkanPresenter::Impl::destroyStaging(FrameSlot& slot)
+void VulkanPresenter::Impl::destroyStaging()
 {
     Device& d = *device;
     d.vkDestroyBuffer(d.device, slot.staging, nullptr);
@@ -1642,21 +1921,14 @@ void VulkanPresenter::Impl::destroyStaging(FrameSlot& slot)
     slot.stagingSize = 0;
 }
 
-// Copies the layers to the staging buffer, and sets up uploads and draws.
-VkResult VulkanPresenter::Impl::upload(FrameSlot& slot, const Layer* layers, size_t count)
+// Copies the layers to the staging buffer, and sets up uploads and draws. Returns VK_NOT_READY
+// if it needs to create something, but isn't allowed to.
+VkResult VulkanPresenter::Impl::upload(const Layer* layers, size_t count, bool allowCreating)
 {
     uploads.clear();
     draws.clear();
-
-    // The slot isn't in use, so textures which weren't needed recently can go away.
-    for (size_t i = slot.textures.size(); i-- > 0;)
-    {
-        if (++slot.textures[i].age > kMaxTextureAge)
-        {
-            destroyTexture(slot.textures[i]);
-            slot.textures.erase(slot.textures.begin() + i);
-        }
-    }
+    for (Texture& texture : slot.textures)
+        texture.age++;
 
     VkDeviceSize size = 0;
     for (size_t i = 0; i < count; i++)
@@ -1686,6 +1958,9 @@ VkResult VulkanPresenter::Impl::upload(FrameSlot& slot, const Layer* layers, siz
 
         if (index == slot.textures.size())
         {
+            if (!allowCreating)
+                return VK_NOT_READY;
+
             Texture texture;
             VkResult res = createTexture(layer.width, layer.height, texture);
             if (res != VK_SUCCESS)
@@ -1702,7 +1977,9 @@ VkResult VulkanPresenter::Impl::upload(FrameSlot& slot, const Layer* layers, siz
         size += VkDeviceSize(layer.width) * layer.height * 4;
     }
 
-    VkResult res = reserveStaging(slot, size);
+    if (!allowCreating && size > slot.stagingSize)
+        return VK_NOT_READY;
+    VkResult res = reserveStaging(size);
     if (res != VK_SUCCESS)
         return res;
 
@@ -1719,12 +1996,57 @@ VkResult VulkanPresenter::Impl::upload(FrameSlot& slot, const Layer* layers, siz
     return VK_SUCCESS;
 }
 
-VkResult VulkanPresenter::Impl::record(FrameSlot& slot, const SwapchainImage& target)
+// Measures the GPU time of the frame. This starts when the GPU gets to it, so it includes
+// waiting for the display to release the image, and anything else running at the same time.
+void VulkanPresenter::Impl::beginTiming()
+{
+    Device& d = *device;
+    slot.timeLabel = nullptr;
+    if (!LatencyTrace::Enabled() || !d.queueProperties.timestampValidBits
+        || size_t(traceWindow) >= std::size(kGpuTimeLabels))
+        return;
+
+    if (!slot.queryPool)
+    {
+        VkQueryPoolCreateInfo info {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+        info.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        info.queryCount = 2;
+        if (Created(d.vkCreateQueryPool(d.device, &info, nullptr, &slot.queryPool), slot.queryPool) != VK_SUCCESS)
+            return;
+    }
+
+    d.vkCmdResetQueryPool(slot.commandBuffer, slot.queryPool, 0, 2);
+    d.vkCmdWriteTimestamp2(slot.commandBuffer, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, slot.queryPool, 0);
+    slot.timeLabel = kGpuTimeLabels[traceWindow];
+    slot.traceFrame = LatencyTrace::CurrentFrame();
+}
+
+void VulkanPresenter::Impl::readTiming()
+{
+    Device& d = *device;
+    if (!slot.timeLabel)
+        return;
+    const char* label = slot.timeLabel;
+    slot.timeLabel = nullptr;
+
+    uint64_t ticks[2];
+    if (d.vkGetQueryPoolResults(d.device, slot.queryPool, 0, 2, sizeof(ticks), ticks, sizeof(ticks[0]),
+        VK_QUERY_RESULT_64_BIT) != VK_SUCCESS)
+        return;
+
+    // The timer may have wrapped around.
+    uint64_t elapsed = (ticks[1] - ticks[0]) & (~uint64_t(0) >> (64 - d.queueProperties.timestampValidBits));
+    LatencyTrace::Mark(label, LatencyTrace::Detail::Context.Instance, slot.traceFrame,
+        int64_t(double(elapsed) * d.timestampPeriod));
+}
+
+VkResult VulkanPresenter::Impl::record(const SwapchainImage& target)
 {
     Device& d = *device;
     VkCommandBuffer cmd = slot.commandBuffer;
     const VkExtent2D extent = swapchainInfo.imageExtent;
 
+    // If prepareFrame() has already done this, there is nothing left to reset.
     VkResult res = d.vkResetCommandPool(d.device, slot.commandPool, 0);
     if (res != VK_SUCCESS)
         return res;
@@ -1734,6 +2056,7 @@ VkResult VulkanPresenter::Impl::record(FrameSlot& slot, const SwapchainImage& ta
     res = d.vkBeginCommandBuffer(cmd, &beginInfo);
     if (res != VK_SUCCESS)
         return res;
+    beginTiming();
 
     auto submitBarriers = [&]()
     {
@@ -1855,87 +2178,155 @@ VkResult VulkanPresenter::Impl::record(FrameSlot& slot, const SwapchainImage& ta
         VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE);
     submitBarriers();
 
+    if (slot.timeLabel)
+        d.vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, slot.queryPool, 1);
     return d.vkEndCommandBuffer(cmd);
 }
 
-VulkanPresenter::Result VulkanPresenter::Impl::present(uint32_t width, uint32_t height, const Layer* layers, size_t count)
+VulkanPresenter::Result VulkanPresenter::Impl::toResult(Status status)
 {
-    auto result = [](Status status) { return status == Status::Failed ? Result::Failed : Result::Skipped; };
-
-    if (!width || !height)
-        return Result::Skipped;
-
-    if (width != requestedWidth || height != requestedHeight)
+    switch (status)
     {
-        requestedWidth = width;
-        requestedHeight = height;
+        case Status::Ok: return Result::Presented;
+        case Status::Failed: return Result::Failed;
+        default: return Result::Skipped;
+    }
+}
+
+void VulkanPresenter::Impl::collectGarbage()
+{
+    if (!retiredSwapchains.empty())
+        destroyRetiredSwapchains(0);
+    if (!device->orphans.empty())
+        device->releaseOrphans(0);
+}
+
+VulkanPresenter::Impl::Status VulkanPresenter::Impl::reclaimFrame()
+{
+    Device& d = *device;
+
+    if (!consumeAbandonedAcquire())
+        return retry(VK_ERROR_OUT_OF_DEVICE_MEMORY, "vkQueueSubmit2");
+    if (!slot.inFlight)
+        return Status::Ok;
+
+    // Never wait for the GPU here. If it can't keep up, drop the new frame instead.
+    uint64_t finished = 0;
+    VkResult res = d.vkGetSemaphoreCounterValue(d.device, timeline, &finished);
+    if (res != VK_SUCCESS)
+        return retry(res, "vkGetSemaphoreCounterValue");
+    if (finished < slot.value)
+        return Status::Retry;
+
+    slot.inFlight = false;
+    readTiming();
+
+    for (size_t i = slot.textures.size(); i-- > 0;)
+    {
+        if (slot.textures[i].age > kMaxTextureAge)
+        {
+            destroyTexture(slot.textures[i]);
+            slot.textures.erase(slot.textures.begin() + i);
+        }
+    }
+
+    return Status::Ok;
+}
+
+VulkanPresenter::Impl::Status VulkanPresenter::Impl::prepareFrame()
+{
+    collectGarbage();
+
+    Status status = reclaimFrame();
+    if (status != Status::Ok)
+        return status;
+
+    VkResult res = device->vkResetCommandPool(device->device, slot.commandPool, 0);
+    if (res != VK_SUCCESS)
+        return retry(res, "vkResetCommandPool");
+
+    // If it's already known that the swapchain is outdated, don't leave that for later. The
+    // first one is only created once there is something to display.
+    if (swapchainInfo.surface && (surfaceLost || swapchainInvalid || checkExtent))
+        return prepareSwapchain();
+    return Status::Ok;
+}
+
+VulkanPresenter::Impl::Status VulkanPresenter::Impl::submitFrame(const BatchItem& item, bool hurry)
+{
+    if (!item.width || !item.height)
+        return Status::Retry;
+
+    if (item.width != requestedWidth || item.height != requestedHeight)
+    {
+        requestedWidth = item.width;
+        requestedHeight = item.height;
         checkExtent = true;
     }
 
     Device& d = *device;
 
-    if (!d.orphans.empty())
-        d.releaseOrphans(0);
-
-    // Never wait for the GPU here. If it can't keep up, drop this frame instead.
-    FrameSlot& slot = slots[currentSlot];
-    uint64_t finished = 0;
-    VkResult res = d.vkGetSemaphoreCounterValue(d.device, timeline, &finished);
-    if (res != VK_SUCCESS)
-        return result(fail(res, "vkGetSemaphoreCounterValue"));
-    if (finished < slot.value)
-        return Result::Skipped;
-
-    Status status = prepareSwapchain();
+    Status status = reclaimFrame();
     if (status != Status::Ok)
-        return result(status);
+        return status;
+
+    // Replacing a swapchain can take several milliseconds.
+    if (hurry && (!swapchain.handle || surfaceLost || swapchainInvalid || checkExtent))
+        return Status::Deferred;
+    status = prepareSwapchain();
+    if (status != Status::Ok)
+        return status;
 
     // Do everything else which could fail before acquiring an image, since there is no
     // way to give one back without presenting it.
-    res = upload(slot, layers, count);
+    VkResult res = upload(item.layers, item.count, !hurry);
+    if (res == VK_NOT_READY)
+        return Status::Deferred;
     if (res != VK_SUCCESS)
-        return result(fail(res, "uploading the layers"));
+        return retry(res, "uploading the layers");
 
-    uint32_t imageIndex = 0;
-    size_t fenceIndex = 0;
     for (int attempt = 0; ; attempt++)
     {
         if (d.hasPresentFences)
         {
             res = reservePresentFence(fenceIndex);
+            if (res == VK_TIMEOUT)
+                return fail(res, "waiting for a present fence");
             if (res != VK_SUCCESS)
-                return result(fail(res, "getting a present fence"));
+                return retry(res, "getting a present fence");
         }
 
-        LatencyTrace::Mark("vk_acquire_begin");
+        LatencyTrace::Mark("vk_acquire_begin", traceWindow);
         res = d.vkAcquireNextImageKHR(d.device, swapchain.handle, 0, slot.acquired, VK_NULL_HANDLE, &imageIndex);
-        LatencyTrace::Mark("vk_acquire_end");
+        LatencyTrace::Mark("vk_acquire_end", traceWindow);
 
         if (res != VK_ERROR_OUT_OF_DATE_KHR)
             break;
 
         swapchainInvalid = true;
+        if (hurry)
+            return Status::Deferred;
         if (attempt > 0)
-            return Result::Skipped;
+            return Status::Retry;
 
         // The window was resized. Try to still show this frame.
         status = prepareSwapchain();
         if (status != Status::Ok)
-            return result(status);
+            return status;
     }
 
     // All images are still in use by the display.
     if (res == VK_NOT_READY || res == VK_TIMEOUT)
-        return Result::Skipped;
+        return Status::Retry;
     if (res == VK_SUBOPTIMAL_KHR)
         checkExtent = true;
     else if (res != VK_SUCCESS)
-        return result(retry(res, "vkAcquireNextImageKHR"));
+        return retry(res, "vkAcquireNextImageKHR");
 
     const SwapchainImage& target = swapchain.images[imageIndex];
-    res = record(slot, target);
+    res = record(target);
     if (res != VK_SUCCESS)
-        return result(failAcquired(slot, res, "recording the command buffer"));
+        return retryAcquired(res, "recording the command buffer");
 
     VkSemaphoreSubmitInfo waitInfo {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
     waitInfo.semaphore = slot.acquired;
@@ -1960,39 +2351,98 @@ VulkanPresenter::Result VulkanPresenter::Impl::present(uint32_t width, uint32_t 
     submitInfo.signalSemaphoreInfoCount = 2;
     submitInfo.pSignalSemaphoreInfos = signalInfos;
 
-    LatencyTrace::Mark("vk_submit_begin");
+    LatencyTrace::Mark("vk_submit_begin", traceWindow);
     res = d.vkQueueSubmit2(d.queue, 1, &submitInfo, VK_NULL_HANDLE);
-    LatencyTrace::Mark("vk_submit_end");
+    LatencyTrace::Mark("vk_submit_end", traceWindow);
     if (res != VK_SUCCESS)
-        return result(failAcquired(slot, res, "vkQueueSubmit2"));
+        return retryAcquired(res, "vkQueueSubmit2");
 
+    slot.inFlight = true;
     slot.value = ++lastValue;
-    currentSlot = (currentSlot + 1) % kFramesInFlight;
+    return Status::Ok;
+}
 
-    VkPresentInfoKHR presentInfo {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
-    presentInfo.waitSemaphoreCount = 1;
-    presentInfo.pWaitSemaphores = &target.rendered;
-    presentInfo.swapchainCount = 1;
-    presentInfo.pSwapchains = &swapchain.handle;
-    presentInfo.pImageIndices = &imageIndex;
+// Displays the submitted frames of all these windows with a single operation.
+void VulkanPresenter::Impl::queuePresents(Device& d, BatchItem* const* items, size_t count)
+{
+    if (!count)
+        return;
+
+    d.presentSemaphores.clear();
+    d.presentSwapchains.clear();
+    d.presentImages.clear();
+    d.presentFences.clear();
+    for (size_t i = 0; i < count; i++)
+    {
+        const Impl& impl = *items[i]->presenter->impl;
+        d.presentSemaphores.push_back(impl.swapchain.images[impl.imageIndex].rendered);
+        d.presentSwapchains.push_back(impl.swapchain.handle);
+        d.presentImages.push_back(impl.imageIndex);
+        if (d.hasPresentFences)
+            d.presentFences.push_back(impl.swapchain.fences[impl.fenceIndex].fence);
+    }
+    d.presentResults.assign(count, VK_RESULT_MAX_ENUM);
+
+    VkPresentInfoKHR info {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+    info.waitSemaphoreCount = uint32_t(count);
+    info.pWaitSemaphores = d.presentSemaphores.data();
+    info.swapchainCount = uint32_t(count);
+    info.pSwapchains = d.presentSwapchains.data();
+    info.pImageIndices = d.presentImages.data();
+    info.pResults = d.presentResults.data();
 
     VkSwapchainPresentFenceInfoEXT fenceInfo {VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_EXT};
     if (d.hasPresentFences)
     {
-        fenceInfo.swapchainCount = 1;
-        fenceInfo.pFences = &swapchain.fences[fenceIndex].fence;
-        presentInfo.pNext = &fenceInfo;
+        fenceInfo.swapchainCount = uint32_t(count);
+        fenceInfo.pFences = d.presentFences.data();
+        info.pNext = &fenceInfo;
     }
 
-    LatencyTrace::Mark("vk_present_begin");
-    res = d.vkQueuePresentKHR(d.queue, &presentInfo);
-    LatencyTrace::Mark("vk_present_end");
+    // The time of a combined present belongs to all of its windows, so it's only recorded once.
+    const bool combined = count > 1;
+    const int64_t traceValue = combined ? int64_t(count) : items[0]->presenter->impl->traceWindow;
+    LatencyTrace::Mark(combined ? "vk_present_batch_begin" : "vk_present_begin", traceValue);
+    VkResult res = d.vkQueuePresentKHR(d.queue, &info);
+    LatencyTrace::Mark(combined ? "vk_present_batch_end" : "vk_present_end", traceValue);
 
+    // In this case nothing was queued for any of the windows. There might be enough memory
+    // to display some of them.
+    if (combined && IsOutOfMemory(res))
+    {
+        for (size_t i = 0; i < count; i++)
+            queuePresents(d, &items[i], 1);
+        return;
+    }
+
+    // Each window has its own result, unless the whole operation has failed.
+    bool separate;
+    switch (res)
+    {
+        case VK_SUCCESS:
+        case VK_SUBOPTIMAL_KHR:
+        case VK_ERROR_OUT_OF_DATE_KHR:
+        case VK_ERROR_SURFACE_LOST_KHR:
+        case VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT:
+            separate = combined;
+            break;
+        default:
+            separate = false;
+            break;
+    }
+    for (size_t i = 0; i < count; i++)
+    {
+        VkResult own = separate && d.presentResults[i] != VK_RESULT_MAX_ENUM ? d.presentResults[i] : res;
+        items[i]->result = toResult(items[i]->presenter->impl->finishPresent(own));
+    }
+}
+
+VulkanPresenter::Impl::Status VulkanPresenter::Impl::finishPresent(VkResult res)
+{
     // Running out of memory is the only error which means that nothing was queued. After
     // any other one, the semaphore and the fence are in use just like after a success.
-    if (d.hasPresentFences)
-        swapchain.fences[fenceIndex].pending =
-            res != VK_ERROR_OUT_OF_HOST_MEMORY && res != VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    if (device->hasPresentFences)
+        swapchain.fences[fenceIndex].pending = !IsOutOfMemory(res);
 
     switch (res)
     {
@@ -2001,17 +2451,20 @@ VulkanPresenter::Result VulkanPresenter::Impl::present(uint32_t width, uint32_t 
             [[fallthrough]];
         case VK_SUCCESS:
             failures = 0;
-            return Result::Presented;
+            return Status::Ok;
 
         case VK_ERROR_OUT_OF_DATE_KHR:
             swapchainInvalid = true;
-            return Result::Skipped;
+            return Status::Retry;
         case VK_ERROR_SURFACE_LOST_KHR:
         case VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT:
-            return result(retry(res, "vkQueuePresentKHR"));
+            return retry(res, "vkQueuePresentKHR");
+        case VK_ERROR_OUT_OF_HOST_MEMORY:
+        case VK_ERROR_OUT_OF_DEVICE_MEMORY:
+            return retryAcquired(res, "vkQueuePresentKHR");
 
         default:
-            return result(fail(res, "vkQueuePresentKHR"));
+            return fail(res, "vkQueuePresentKHR");
     }
 }
 
@@ -2019,6 +2472,8 @@ VulkanPresenter::Device::Device() = default;
 
 VulkanPresenter::Device::~Device()
 {
+    savePipelineCache();
+
     // Nothing else is going to check on these after this.
     releaseOrphans(kTeardownTimeout);
     if (!orphans.empty())
@@ -2042,6 +2497,7 @@ VulkanPresenter::Device::~Device()
         vkDestroyDescriptorSetLayout(device, setLayout, nullptr);
         vkDestroySampler(device, nearestSampler, nullptr);
         vkDestroySampler(device, linearSampler, nullptr);
+        vkDestroyPipelineCache(device, pipelineCache, nullptr);
 
         vkDestroyDevice(device, nullptr);
     }
@@ -2095,10 +2551,100 @@ bool VulkanPresenter::valid() const
     return impl && impl->ok && !impl->device->lost;
 }
 
+VulkanPresenter::Result VulkanPresenter::prepareFrame()
+{
+    return valid() ? Impl::toResult(impl->prepareFrame()) : Result::Failed;
+}
+
 VulkanPresenter::Result VulkanPresenter::present(uint32_t width, uint32_t height, const Layer* layers, size_t count)
 {
-    if (!valid())
-        return Result::Failed;
+    BatchItem item {this, width, height, layers, count, Result::Failed};
+    presentBatch(&item, 1);
+    return item.result;
+}
 
-    return impl->present(width, height, layers, count);
+void VulkanPresenter::presentBatch(BatchItem* items, size_t count)
+{
+    Device* device = nullptr;
+
+    for (size_t i = 0; i < count; i++)
+    {
+        BatchItem& item = items[i];
+        item.result = Result::Failed;
+        if (!item.presenter || !item.presenter->valid())
+            continue;
+
+        Impl& impl = *item.presenter->impl;
+        if (!device)
+        {
+            device = impl.device;
+            device->submitted.clear();
+            device->deferred.clear();
+        }
+
+        // From the first submitted frame on, nothing may delay displaying it. Windows of
+        // another device can't be combined at all.
+        Impl::Status status = Impl::Status::Deferred;
+        if (impl.device == device)
+            status = impl.submitFrame(item, !device->submitted.empty());
+        if (status == Impl::Status::Deferred)
+            device->deferred.push_back(&item);
+        else if (status != Impl::Status::Ok)
+            item.result = Impl::toResult(status);
+        else if (device->serialPresents)
+        {
+            BatchItem* single = &item;
+            Impl::queuePresents(*device, &single, 1);
+        }
+        else
+            device->submitted.push_back(&item);
+    }
+    if (!device)
+        return;
+
+    Impl::queuePresents(*device, device->submitted.data(), device->submitted.size());
+
+    for (BatchItem* item : device->deferred)
+    {
+        // The device might have been lost in the meantime.
+        if (!item->presenter->valid())
+            continue;
+
+        Impl& impl = *item->presenter->impl;
+        Impl::Status status = impl.submitFrame(*item, false);
+        if (status == Impl::Status::Ok)
+            Impl::queuePresents(*impl.device, &item, 1);
+        else
+            item->result = Impl::toResult(status);
+    }
+
+    for (size_t i = 0; i < count; i++)
+    {
+        if (items[i].presenter && items[i].presenter->valid())
+            items[i].presenter->impl->collectGarbage();
+    }
+}
+
+void VulkanPresenter::setTraceWindow(int window)
+{
+    if (impl)
+        impl->traceWindow = window;
+}
+
+bool GetVulkanDeviceView(const std::shared_ptr<VulkanPresenter::Device>& device, VulkanDeviceView& view)
+{
+    if (!device || !device->device || device->lost || !device->hasMaintenance4
+        || !(device->queueProperties.queueFlags & VK_QUEUE_COMPUTE_BIT))
+        return false;
+
+    view.owner = device;
+    view.instance = device->instance;
+    view.physicalDevice = device->physicalDevice;
+    view.device = device->device;
+    view.queue = device->queue;
+    view.queueFamily = device->queueFamily;
+    view.getInstanceProcAddr = GetLoader().vkGetInstanceProcAddr;
+    view.getDeviceProcAddr = device->vkGetDeviceProcAddr;
+    view.pipelineCache = device->pipelineCache;
+    return true;
 }

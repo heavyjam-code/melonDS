@@ -167,9 +167,25 @@ private:
     {
         int renderer = 0;
         melonDS::RendererSettings settings {};
+#ifdef VULKAN_ENABLED
+        bool vulkan = false;
+        bool early = false;
+        bool pacing = false;
+#endif
     };
     QMutex videoConfigMutex;
     VideoConfig pendingVideo, video;
+
+#ifdef VULKAN_ENABLED
+    bool vulkanPacing() const { return video.pacing; }
+    void prepareVideoFrame();
+    melonDS::u32 runGuestFrame();
+    void onFrameReady(const melonDS::SoftwareFrame& frame);
+    bool earlyReady = false;
+    bool earlyPresented = false;
+    bool earlyDisabled = false;
+    unsigned slowEarlyPresents = 0;
+#endif
 
     enum EmuStatusKind
     {

@@ -97,6 +97,8 @@ DefaultList<bool> DefaultBools =
 {
     {"Screen.Filter", true},
     {"Screen.UseVulkan", false},
+    {"Screen.VulkanEarlyPresent", false},
+    {"Screen.VulkanFramePacing", false},
     {"3D.Soft.Threaded", true},
     {"3D.GL.HiresCoordinates", true},
     {"LimitFPS", true},

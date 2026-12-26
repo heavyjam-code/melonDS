@@ -55,6 +55,7 @@ foreach (STAGE Vert Frag)
 endforeach()
 
 target_sources(melonDS PRIVATE
+    VulkanDeviceView.h
     VulkanPresenter.cpp
     VulkanPresenter.h
     ScreenPanelVulkan.cpp

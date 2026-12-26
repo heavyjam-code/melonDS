@@ -16,6 +16,7 @@
     with melonDS. If not, see http://www.gnu.org/licenses/.
 */
 
+#include <cstdlib>
 #include <string.h>
 #include "NDS.h"
 #include "GPU.h"
@@ -24,6 +25,8 @@
 #include "ARMJIT.h"
 
 #include "GPU_Soft.h"
+#define XXH_STATIC_LINKING_ONLY
+#include "xxhash/xxhash.h"
 
 namespace melonDS
 {
@@ -127,7 +130,7 @@ void GPU::ResetVRAMCache() noexcept
 
 void GPU::Reset() noexcept
 {
-    HasCompletedFrame = false;
+    InvalidateSoftwareFrame();
     ScreensEnabled = false;
     ScreenSwap = false;
 
@@ -201,7 +204,7 @@ void GPU::Reset() noexcept
 
 void GPU::Stop() noexcept
 {
-    HasCompletedFrame = false;
+    InvalidateSoftwareFrame();
     Rend->Stop();
 }
 
@@ -306,7 +309,8 @@ void GPU::DoSavestate(Savestate* file) noexcept
 
     if (!file->Saving)
     {
-        HasCompletedFrame = false;
+        InvalidateSoftwareFrame();
+        FrameCaptureActive = CaptureEnable;
         ResetVRAMCache();
         OAMDirty = 0x3;
         PaletteDirty = 0x5F;
@@ -318,7 +322,7 @@ void GPU::DoSavestate(Savestate* file) noexcept
 
 void GPU::SetRenderer(std::unique_ptr<Renderer>&& renderer) noexcept
 {
-    HasCompletedFrame = false;
+    InvalidateSoftwareFrame();
     SyncAllVRAMCaptures();
 
     bool good = false;
@@ -357,11 +361,108 @@ bool GPU::GetFramebuffers(void** top, void** bottom)
 bool GPU::GetSoftwareFrame(SoftwareFrame& frame) const noexcept
 {
     frame = {};
-    if (!HasCompletedFrame || !Rend->GetSoftwareFrame(frame))
+    if (!CompletedFrameVersion || !Rend->GetSoftwareFrame(frame))
         return false;
 
-    frame.id = FrameVersion;
+    frame.id = CompletedFrameVersion;
     return true;
+}
+
+void GPU::SetFrameReadyCallback(FrameReadyCallback callback, void* userdata) noexcept
+{
+    FrameReady = callback;
+    FrameReadyData = callback ? userdata : nullptr;
+    FrameProgress.Cancel();
+}
+
+void GPU::InvalidateSoftwareFrame() noexcept
+{
+    SetFrameReadyCallback(nullptr, nullptr);
+    CompletedFrameVersion = 0;
+    DrawingFrameVersion = 0;
+    FrameCaptureActive = false;
+}
+
+bool GPU::CanPublishSoftwareFrame() const noexcept
+{
+    return NDS.IsRunning() && !(NDS.CPUStop & (CPUStop_Sleep | CPUStop_Wakeup))
+        && !VCountOverride && !GPU3D.AbortFrame;
+}
+
+static bool FrameHashTracingEnabled() noexcept
+{
+    if (!LatencyTrace::Enabled()) return false;
+
+    static const bool enabled = [] {
+        const char* value = std::getenv("MELONDS_FRAME_HASHES");
+        return value && strcmp(value, "1") == 0;
+    }();
+    return enabled;
+}
+
+static s64 HashSoftwarePlane(const u32* pixels) noexcept
+{
+    XXH3_state_t hash;
+    XXH3_INITSTATE(&hash);
+    XXH3_64bits_reset(&hash);
+
+    u8 bgr[SoftwareFrame::Width * 3];
+    for (u32 y = 0; y < SoftwareFrame::Height; ++y)
+    {
+        for (u32 x = 0; x < SoftwareFrame::Width; ++x)
+        {
+            u32 color = *pixels++;
+            bgr[x * 3] = static_cast<u8>(color);
+            bgr[x * 3 + 1] = static_cast<u8>(color >> 8);
+            bgr[x * 3 + 2] = static_cast<u8>(color >> 16);
+        }
+        XXH3_64bits_update(&hash, bgr, sizeof(bgr));
+    }
+    // The trace value is signed and preserves the hash bits on supported hosts.
+    return static_cast<s64>(XXH3_64bits_digest(&hash));
+}
+
+void GPU::PublishSoftwareFrame(u32 line) noexcept
+{
+    if (!FrameProgress.Seal(line, CanPublishSoftwareFrame()))
+        return;
+
+    SoftwareFrame frame;
+    if (!Rend->GetDrawingSoftwareFrame(frame))
+        return;
+
+    frame.id = DrawingFrameVersion = ++FrameVersion;
+    auto callback = FrameReady;
+    void* userdata = FrameReadyData;
+    SetFrameReadyCallback(nullptr, nullptr);
+
+    LatencyTrace::Mark("gpu.frame.ready", static_cast<s64>(frame.id));
+    callback(userdata, frame);
+
+    if (FrameHashTracingEnabled())
+    {
+        LatencyTrace::Mark("frame.hash.early.top", HashSoftwarePlane(frame.planes[0]));
+        LatencyTrace::Mark("frame.hash.early.bottom", HashSoftwarePlane(frame.planes[1]));
+    }
+}
+
+void GPU::TraceCompletedSoftwareFrame() const noexcept
+{
+    SoftwareFrame frame;
+    if (!GetSoftwareFrame(frame))
+        return;
+
+    LatencyTrace::Mark("frame.hash.top", HashSoftwarePlane(frame.planes[0]));
+    LatencyTrace::Mark("frame.hash.bottom", HashSoftwarePlane(frame.planes[1]));
+    LatencyTrace::Mark("frame.hash.capture_active", FrameCaptureActive);
+    if (FrameCaptureActive)
+    {
+        static constexpr const char* banks[] = {
+            "frame.hash.vram_a", "frame.hash.vram_b", "frame.hash.vram_c", "frame.hash.vram_d"
+        };
+        for (u32 bank = 0; bank < 4; ++bank)
+            LatencyTrace::Mark(banks[bank], static_cast<s64>(XXH3_64bits(VRAM[bank], sizeof(VRAM_A))));
+    }
 }
 
 
@@ -1142,6 +1243,10 @@ void GPU::DisplayFIFO(u32 x) noexcept
 
 void GPU::StartFrame() noexcept
 {
+    DrawingFrameVersion = 0;
+    if (FrameReady)
+        FrameProgress.Begin(CanPublishSoftwareFrame());
+
     ScreensEnabled = !!(NDS.PowerControl9 & (1<<0));
 
     // only run the display FIFO if needed:
@@ -1169,7 +1274,11 @@ void GPU::StartHBlank(u32 line) noexcept
         // draw
         // note: this should start 48 cycles after the scanline start
         if (line < 192)
+        {
             Rend->DrawScanline(line);
+            if (FrameReady)
+                FrameProgress.DrawnScanline(line, VCount);
+        }
         if (line < 191)
             Rend->DrawSprites(line+1);
 
@@ -1201,8 +1310,9 @@ void GPU::StartHBlank(u32 line) noexcept
 void GPU::FinishFrame(u32 lines) noexcept
 {
     Rend->SwapBuffers();
-    ++FrameVersion;
-    HasCompletedFrame = true;
+    CompletedFrameVersion = DrawingFrameVersion ? DrawingFrameVersion : ++FrameVersion;
+    DrawingFrameVersion = 0;
+    SetFrameReadyCallback(nullptr, nullptr);
 
     TotalScanlines = lines;
 
@@ -1211,10 +1321,16 @@ void GPU::FinishFrame(u32 lines) noexcept
         Rend->Restart3DRendering();
         GPU3D.AbortFrame = false;
     }
+
+    if (FrameHashTracingEnabled())
+        TraceCompletedSoftwareFrame();
+    FrameCaptureActive = FrameCaptureActive && CaptureEnable;
 }
 
 void GPU::BlankFrame() noexcept
 {
+    SetFrameReadyCallback(nullptr, nullptr);
+
     /*int backbuf = FrontBuffer ? 0 : 1;
     int fbsize;
     if (GPU3D.IsRendererAccelerated())
@@ -1277,15 +1393,17 @@ void GPU::StartScanline(u32 line) noexcept
     if ((VCount < 192) && RunFIFO)
         NDS.ScheduleEvent(Event_DisplayFIFO, false, 32, 0, 0);
 
+    const bool vblank = VCount == 192;
     if (VCount == 0)
     {
         if (CaptureCnt & (1<<31))
         {
             CaptureEnable = true;
+            FrameCaptureActive = true;
             CheckCaptureStart();
         }
     }
-    else if (VCount == 192)
+    else if (vblank)
     {
         // VBlank
         LatencyTrace::Mark("gpu.line192.vblank");
@@ -1294,7 +1412,10 @@ void GPU::StartScanline(u32 line) noexcept
         SetDispStatIRQ(1, 0);
 
         if (CaptureEnable)
+        {
+            FrameCaptureActive = true;
             CheckCaptureEnd();
+        }
 
         DispFIFOReadPtr = 0;
         DispFIFOWritePtr = 0;
@@ -1354,11 +1475,15 @@ void GPU::StartScanline(u32 line) noexcept
         DispStat[1] &= ~(1<<2);
 
     NDS.ScheduleEvent(Event_LCD, true, HBLANK_CYCLES, LCD_StartHBlank, line);
+
+    if (FrameReady && vblank)
+        PublishSoftwareFrame(line);
 }
 
 
 void GPU::Restart3DFrame() noexcept
 {
+    SetFrameReadyCallback(nullptr, nullptr);
     Rend->Restart3DRendering();
 }
 
@@ -1407,6 +1532,7 @@ void GPU::SetVCount(u16 val, u16 mask) noexcept
 
     GPU3D.AbortFrame = true; // CHECKME: this probably shouldn't be done if the vcount written is the same as the vcount of the next scanline
     VCountOverride = true;
+    FrameProgress.Cancel();
 }
 
 template <u32 Size, u32 MappingGranularity>

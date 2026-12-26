@@ -83,18 +83,10 @@ void EmuInstance::inputInit()
     }
     joyMutex = joyMutexGlobal;
 
-    keyInputMask = 0xFFF;
-    joyInputMask = 0xFFF;
-    inputMask = 0xFFF;
-
-    keyHotkeyMask = 0;
-    joyHotkeyMask = 0;
     hotkeyMask = 0;
     lastHotkeyMask = 0;
-
-    isTouching = false;
-    touchX = 0;
-    touchY = 0;
+    hotkeyPress = 0;
+    hotkeyRelease = 0;
 
     joystick = nullptr;
     controller = nullptr;
@@ -327,43 +319,39 @@ int getEventKeyVal(QKeyEvent* event)
 void EmuInstance::onKeyPress(QKeyEvent* event)
 {
     LatencyTrace::Mark("input.key.press", instanceID, 0);
-
-    int keyHK = getEventKeyVal(event);
-    int keyKP = keyHK;
-    if (event->modifiers() != Qt::KeypadModifier)
-        keyKP &= ~event->modifiers();
-
-    for (int i = 0; i < 12; i++)
-        if (keyKP == keyMapping[i])
-            keyInputMask &= ~(1<<i);
-
-    for (int i = 0; i < HK_MAX; i++)
-        if (keyHK == hkKeyMapping[i])
-            keyHotkeyMask |= (1<<i);
+    updateKeyState(event, true);
 }
 
 void EmuInstance::onKeyRelease(QKeyEvent* event)
 {
     LatencyTrace::Mark("input.key.release", instanceID, 0);
+    updateKeyState(event, false);
+}
 
+void EmuInstance::updateKeyState(QKeyEvent* event, bool pressed)
+{
     int keyHK = getEventKeyVal(event);
     int keyKP = keyHK;
     if (event->modifiers() != Qt::KeypadModifier)
         keyKP &= ~event->modifiers();
 
+    u32 keys = 0;
     for (int i = 0; i < 12; i++)
         if (keyKP == keyMapping[i])
-            keyInputMask |= (1<<i);
+            keys |= 1U << i;
 
+    u32 hotkeys = 0;
     for (int i = 0; i < HK_MAX; i++)
         if (keyHK == hkKeyMapping[i])
-            keyHotkeyMask &= ~(1<<i);
+            hotkeys |= 1U << i;
+
+    if (keys || hotkeys)
+        hostInput.SetKeys(keys, hotkeys, pressed);
 }
 
 void EmuInstance::keyReleaseAll()
 {
-    keyInputMask = 0xFFF;
-    keyHotkeyMask = 0;
+    hostInput.ReleaseKeys();
 }
 
 bool EmuInstance::joystickButtonDown(int val)
@@ -422,7 +410,7 @@ bool EmuInstance::joystickButtonDown(int val)
     return false;
 }
 
-void EmuInstance::inputProcess()
+HostInputState::Snapshot EmuInstance::inputProcess()
 {
     LatencyTrace::Mark("input.poll.begin");
     SDL_LockMutex(joyMutex.get());
@@ -441,42 +429,39 @@ void EmuInstance::inputProcess()
         openJoystick();
     }
 
-    joyInputMask = 0xFFF;
+    u32 joyInputMask = HostInputState::AllKeysReleased;
+    u32 joyHotkeyMask = 0;
     if (joystick)
     {
         for (int i = 0; i < 12; i++)
             if (joystickButtonDown(joyMapping[i]))
                 joyInputMask &= ~(1 << i);
-    }
 
-    inputMask = keyInputMask & joyInputMask;
-
-    joyHotkeyMask = 0;
-    if (joystick)
-    {
         for (int i = 0; i < HK_MAX; i++)
             if (joystickButtonDown(hkJoyMapping[i]))
                 joyHotkeyMask |= (1 << i);
     }
+    SDL_UnlockMutex(joyMutex.get());
 
-    hotkeyMask = keyHotkeyMask | joyHotkeyMask;
+    auto input = hostInput.Sample();
+    input.Keys &= joyInputMask;
+    input.Hotkeys |= joyHotkeyMask;
+    hotkeyMask = input.Hotkeys;
     hotkeyPress = hotkeyMask & ~lastHotkeyMask;
     hotkeyRelease = lastHotkeyMask & ~hotkeyMask;
     lastHotkeyMask = hotkeyMask;
-    SDL_UnlockMutex(joyMutex.get());
-    LatencyTrace::Mark("input.poll.end", inputMask);
+    LatencyTrace::Mark("input.poll.end", input.Keys);
+    return input;
 }
 
 void EmuInstance::touchScreen(int x, int y)
 {
     LatencyTrace::Mark("input.touch", instanceID, 0);
-    touchX = x;
-    touchY = y;
-    isTouching = true;
+    hostInput.Touch(x, y);
 }
 
 void EmuInstance::releaseScreen()
 {
     LatencyTrace::Mark("input.touch.release", instanceID, 0);
-    isTouching = false;
+    hostInput.ReleaseTouch();
 }

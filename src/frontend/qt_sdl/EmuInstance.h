@@ -28,6 +28,7 @@
 #include "EmuThread.h"
 #include "Window.h"
 #include "Config.h"
+#include "HostInputState.h"
 #include "SaveManager.h"
 #ifdef VULKAN_ENABLED
 #include "VulkanPresenter.h"
@@ -142,6 +143,9 @@ public:
         EmuInstance& instance;
         bool acquired;
     };
+
+    bool prepareVideoFrame();
+    bool presentEarly(const melonDS::SoftwareFrame& frame);
 
     // A GUI change can affect multiple instances, including child windows.
     // Hold off further draws until the change (or its deferred retry) finishes.
@@ -280,13 +284,14 @@ private:
 
     void onKeyPress(QKeyEvent* event);
     void onKeyRelease(QKeyEvent* event);
+    void updateKeyState(QKeyEvent* event, bool pressed);
     void keyReleaseAll();
 
     void openJoystick();
     void closeJoystick();
     bool joystickButtonDown(int val);
 
-    void inputProcess();
+    melonDS::HostInputState::Snapshot inputProcess();
 
     bool hotkeyDown(int id)     { return hotkeyMask    & (1<<id); }
     bool hotkeyPressed(int id)  { return hotkeyPress   & (1<<id); }
@@ -344,14 +349,14 @@ public:
     std::unique_ptr<SaveManager> gbaSave;
     std::unique_ptr<SaveManager> firmwareSave;
 
-    bool doLimitFPS;
-    double curFPS;
+    std::atomic<bool> doLimitFPS {false};
+    std::atomic<double> curFPS {60.0};
     double targetFPS;
     double fastForwardFPS;
     double slowmoFPS;
     bool fastForwardToggled;
     bool slowmoToggled;
-    bool doAudioSync;
+    std::atomic<bool> doAudioSync {false};
 private:
 
     std::unique_ptr<melonDS::Savestate> backupState;
@@ -361,6 +366,7 @@ private:
     bool cheatsOn;
 
     SDL_AudioDeviceID audioDevice;
+    std::atomic<bool> audioTraceActive {false};
     int audioFreq;
     int audioBufSize;
     float audioSampleFrac;
@@ -415,15 +421,9 @@ private:
     static std::shared_ptr<SDL_mutex> joyMutexGlobal;
     std::shared_ptr<SDL_mutex> joyMutex;
 
-    melonDS::u32 keyInputMask, joyInputMask;
-    melonDS::u32 keyHotkeyMask, joyHotkeyMask;
+    melonDS::HostInputState hostInput;
     melonDS::u32 hotkeyMask, lastHotkeyMask;
     melonDS::u32 hotkeyPress, hotkeyRelease;
-
-    melonDS::u32 inputMask;
-
-    bool isTouching;
-    melonDS::u16 touchX, touchY;
 
     friend class EmuThread;
     friend class MainWindow;
