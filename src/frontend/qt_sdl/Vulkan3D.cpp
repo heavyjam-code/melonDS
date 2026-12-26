@@ -1037,6 +1037,23 @@ void Vulkan3D::Dispatch(const MetaUniform& meta, u32 numIndices, bool wbuffer)
         vkCmdDispatchIndirect(Cmd, Buffers[Bins].Handle, offsetof(BinHeader, SortWorkWorkCount));
         ComputeBarrier(true);
 
+        // Variants scatter to distinct GPU-assigned slots, but their descriptors
+        // span the same three arrays. Order only those compute storage writes
+        // between dispatches. The depth pass below makes all three readable.
+        const auto tileWrite = [&](Binding binding) {
+            VkBufferMemoryBarrier2 barrier {VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2};
+            barrier.srcStageMask = barrier.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+            barrier.srcAccessMask = barrier.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+            barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            barrier.buffer = Buffers[binding].Handle;
+            barrier.size = VK_WHOLE_SIZE;
+            return barrier;
+        };
+        const VkBufferMemoryBarrier2 tiles[] {tileWrite(ColorTiles), tileWrite(DepthTiles), tileWrite(AttrTiles)};
+        VkDependencyInfo tileWrites {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        tileWrites.bufferMemoryBarrierCount = std::size(tiles);
+        tileWrites.pBufferMemoryBarriers = tiles;
+
         const bool highlight = meta.DispCnt & (1 << 1);
         const u32 plain[] = {5, 5, highlight ? 9u : 7u, 5, 19};
         const u32 textured[] = {13, 11, highlight ? 17u : 15u, 11, 19};
@@ -1060,8 +1077,8 @@ void Vulkan3D::Dispatch(const MetaUniform& meta, u32 numIndices, bool wbuffer)
                 push.InvTextureSize[1] = 1.f / float(image->Height);
             }
             vkCmdPushConstants(Cmd, PipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
-            // Variant work lists write disjoint tile ranges in the original
-            // polygon order. The depth pass consumes all variants together.
+            if (i)
+                vkCmdPipelineBarrier2(Cmd, &tileWrites);
             vkCmdDispatchIndirect(Cmd, Buffers[Bins].Handle, i * sizeof(BinHeader::VariantWorkCount[0]));
         }
     }

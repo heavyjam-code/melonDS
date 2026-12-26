@@ -62,6 +62,7 @@
 #include <chrono>
 #include "FramePacer.h"
 #include "Vulkan2D.h"
+#include "Vulkan3D.h"
 #endif
 
 using namespace melonDS;
@@ -616,7 +617,7 @@ u32 EmuThread::runGuestFrame()
         lines = nds.RunFrame();
 
     if (activeVulkanLevel && VulkanRendererLevel(nds.GetRenderer()) != activeVulkanLevel)
-        reportVulkanRenderer();
+        reportVulkanRenderer(false);
     return lines;
 }
 
@@ -641,9 +642,10 @@ void EmuThread::onFrameReady(u64 frameID)
     }
 }
 
-void EmuThread::reportVulkanRenderer()
+void EmuThread::reportVulkanRenderer(bool afterRebuild)
 {
-    activeVulkanLevel = VulkanRendererLevel(emuInstance->nds->GetRenderer());
+    const auto& renderer = emuInstance->nds->GetRenderer();
+    activeVulkanLevel = VulkanRendererLevel(renderer);
     if (activeVulkanLevel != requestedVulkanLevel)
     {
         LatencyTrace::Mark("video.renderer.vulkan_fallback", activeVulkanLevel);
@@ -655,6 +657,20 @@ void EmuThread::reportVulkanRenderer()
     case 2: LatencyTrace::Mark("video.renderer.vulkan_3d"); break;
     case 1: LatencyTrace::Mark("video.renderer.vulkan_2d"); break;
     default: LatencyTrace::Mark("video.renderer.software"); break;
+    }
+
+    if (!afterRebuild || activeVulkanLevel != 2)
+        return;
+
+    Vulkan3DStats stats;
+    const u32 requestedScale = Vulkan3DRequestedScale(requestedVulkanScale);
+    if (GetVulkan3DStats(renderer, stats) && stats.scale < requestedScale)
+    {
+        LatencyTrace::Mark("video.renderer.vulkan_scale_fallback", stats.scale);
+        Platform::Log(Platform::LogLevel::Warn, "Vulkan 3D: requested %ux, using %ux resolution\n",
+                      requestedScale, stats.scale);
+        emuInstance->osdAddMessage(0xFFA0A0, "Vulkan 3D: requested %ux, using %ux resolution",
+                                  requestedScale, stats.scale);
     }
 }
 #endif
@@ -1113,7 +1129,7 @@ void EmuThread::updateRenderer()
 #ifdef VULKAN_ENABLED
     if (level)
     {
-        if (rebuild) reportVulkanRenderer();
+        if (rebuild) reportVulkanRenderer(true);
         return;
     }
     activeVulkanLevel = 0;

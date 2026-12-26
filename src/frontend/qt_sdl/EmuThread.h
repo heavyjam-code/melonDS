@@ -183,7 +183,7 @@ private:
     void prepareVideoFrame();
     melonDS::u32 runGuestFrame();
     void onFrameReady(melonDS::u64 frameID);
-    void reportVulkanRenderer();
+    void reportVulkanRenderer(bool afterRebuild);
     int requestedVulkanLevel = 0;
     melonDS::u32 requestedVulkanScale = 1;
     int activeVulkanLevel = 0;

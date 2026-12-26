@@ -161,7 +161,7 @@ public:
     // Layer::source, and vk_gpu_source_done, once the GPU has finished such a frame. The latter
     // is recorded for the original frame, but only when the next one is prepared or presented.
     // Each vk_gpu_source is followed by a vk_gpu_source_scale, with the scale as the value, and
-    // by a vk_gpu_copy.window<N> for each of the images which were copied. Its value is
+    // by vk_gpu_copy.window<N>.top or vk_gpu_copy.window<N>.bottom for each copied screen. Its value is
     // width * 1000000 + height of the texture, and the copy always covers all of that.
     //
     // vk_cpu_screen has the window as its value, and is recorded for submitted frames where an

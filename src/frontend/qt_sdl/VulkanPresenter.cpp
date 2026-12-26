@@ -96,9 +96,15 @@ constexpr uint64_t kMaxPipelineCacheSize = 256 * 1024 * 1024;
 constexpr const char* kGpuTimeLabels[] =
     {"vk_gpu_ns.window0", "vk_gpu_ns.window1", "vk_gpu_ns.window2", "vk_gpu_ns.window3"};
 
-// The size of each texture copied from an image on the GPU, also by window.
-constexpr const char* kGpuCopyLabels[] =
-    {"vk_gpu_copy.window0", "vk_gpu_copy.window1", "vk_gpu_copy.window2", "vk_gpu_copy.window3"};
+// The size of each texture copied from an image on the GPU, by window and layer of that image.
+// Both are traced at the same time with the same value, so only the label tells them apart.
+constexpr const char* kGpuCopyLabels[][2] =
+{
+    {"vk_gpu_copy.window0.top", "vk_gpu_copy.window0.bottom"},
+    {"vk_gpu_copy.window1.top", "vk_gpu_copy.window1.bottom"},
+    {"vk_gpu_copy.window2.top", "vk_gpu_copy.window2.bottom"},
+    {"vk_gpu_copy.window3.top", "vk_gpu_copy.window3.bottom"},
+};
 
 #define VULKAN_INSTANCE_FUNCTIONS(X) \
     X(vkCreateDevice) \
@@ -2613,7 +2619,8 @@ void VulkanPresenter::Impl::traceUploads(uint32_t scale, bool pixels)
         // This is what the texture was created with, and not what was asked for.
         const Texture& texture = slot.textures[upload.texture];
         if (upload.source)
-            LatencyTrace::Mark(kGpuCopyLabels[traceWindow], int64_t(texture.width) * 1'000'000 + texture.height);
+            LatencyTrace::Mark(kGpuCopyLabels[traceWindow][upload.sourceLayer ? 1 : 0],
+                int64_t(texture.width) * 1'000'000 + texture.height);
     }
 }
 
