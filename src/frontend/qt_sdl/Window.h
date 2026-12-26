@@ -40,6 +40,9 @@
 
 class EmuInstance;
 class EmuThread;
+#ifdef VULKAN_ENABLED
+class ScreenPanelVulkan;
+#endif
 
 const int kMaxRecentROMs = 10;
 
@@ -63,6 +66,9 @@ public:
     void toggleFullscreen();
 
     bool hasOpenGL() { return hasOGL; }
+#ifdef VULKAN_ENABLED
+    bool hasVulkan() const { return vulkanPanel != nullptr; }
+#endif
     GL::Context* getOGLContext();
     void initOpenGL();
     void deinitOpenGL();
@@ -203,7 +209,14 @@ private:
     QStringList pickROM(bool gba);
     void updateCartInserted(bool gba);
 
-    void createScreenPanel();
+    void createScreenPanel(bool nativeFallback = false);
+#ifdef VULKAN_ENABLED
+    friend class ScreenPanelVulkan;
+    friend class EmuInstance;
+    void releaseVulkan();
+    void fallbackFromVulkan();
+    ScreenPanelVulkan* vulkanPanel = nullptr;
+#endif
 
     bool lanWarning(bool host);
 
@@ -211,8 +224,8 @@ private:
 
     bool hasOGL;
 
-    bool pauseOnLostFocus;
-    bool pausedManually;
+    bool pauseOnLostFocus = false;
+    bool pausedManually = false;
 
     int windowID;
     bool enabledSaved;

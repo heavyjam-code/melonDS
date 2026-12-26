@@ -1,7 +1,8 @@
 # Low-latency Vulkan renderer for melonDS
 
-**Status:** Proposed design for the Windows desktop frontend, based on revision
-`6d6a9d6c`. No latency measurements have been taken yet.
+The Windows desktop frontend has an initial presenter implementation and host
+timing instrumentation. The proposed architecture is based on revision
+`6d6a9d6c`. The smoke checks below establish the current end-of-frame baseline.
 
 **Goal:** Minimize the time from a physical button press to the first visible
 response on a fixed-refresh display. Tearing is acceptable. Preserve normal
@@ -12,23 +13,91 @@ isolates the cost of presentation before porting the DS graphics pipeline.
 The most promising experiment is to present both completed screens at guest
 VBlank, before the next frame's 3D workload enters the GPU queue.
 
-## Where time goes today
+## Try the initial presenter
 
-In [EmuThread::run](src/frontend/qt_sdl/EmuThread.cpp#L158), the frontend polls
+1. Follow the [Windows build instructions](BUILD.md#windows) and add
+   `-DENABLE_VULKAN=ON` when configuring CMake for Win32. The build option
+   defaults to off. Install Vulkan headers and a GLSL compiler that targets
+   Vulkan 1.3. On MSYS2, install `<prefix>-vulkan-headers` and
+   `<prefix>-shaderc` or `<prefix>-glslang`. With the Vulkan SDK, run CMake
+   with `VULKAN_SDK` set. CMake looks for `glslc`, `glslangValidator` or
+   `glslang`. The presenter loads `vulkan-1.dll` at runtime and requires a
+   Vulkan 1.3 device. [Vulkan build configuration](src/frontend/qt_sdl/VulkanPresenter.cmake)
+2. In **Config → Video settings**, choose **Software** as the renderer and
+   **Vulkan (experimental)** as the display backend. Existing settings retain
+   their display backend by default.
+3. To request the installed `VK_LAYER_KHRONOS_validation` layer, set
+   `$env:MELONDS_VULKAN_VALIDATION = "1"` before launching melonDS. The
+   validation run used `$env:VK_LOADER_LAYERS_DISABLE = "~implicit~"` to
+   disable implicit overlays.
+4. For a short timing capture, set `MELONDS_LATENCY_TRACE` to an absolute CSV
+   path before launching melonDS. In PowerShell, use
+   `$env:MELONDS_LATENCY_TRACE = "C:\traces\melonDS.csv"` with an existing
+   destination directory. Run the test and close melonDS normally to write the
+   buffered trace. From the repository root, run
+   `python tools/latency-trace.py "C:\traces\melonDS.csv"` to see event counts,
+   dropped records and median, p95 and p99 timings for paired events.
+   The analyzer lists frame 0 events separately and excludes them from
+   frame totals and timing samples. It uses the window IDs from
+   `vk.presented`, `vk.skipped` and `vk.failed` to report Vulkan timings
+   per window.
+
+The Vulkan presenter uploads CPU-rendered screen pixels at the normal end of
+the emulated frame using two submission slots per window. Early presentation
+and Vulkan 2D and 3D rendering are planned experiments. The CSV records
+host-side timing, and the recorder drops new events after its in-memory buffer
+fills. For a deterministic response on both screens, use the original pattern
+ROM and press DS A. Measuring physical input-to-photon latency requires an
+external input trigger and display sensor. [Latency test ROM](tools/latency-test/README.md)
+
+## Smoke checks
+
+- Win32 MinGW Qt 6 release builds succeeded with `ENABLE_VULKAN` on and off.
+  Both generated presenter shaders passed `spirv-val --target-env vulkan1.3`.
+  The Vulkan-enabled executable has no load-time import of `vulkan-1.dll`.
+- On an inactive desktop, the NVIDIA RTX 5080 with driver 621.47 used
+  `IMMEDIATE` and reported zero Khronos validation errors. The final packaged
+  pattern-ROM run used software 3D and Vulkan presentation with five resize
+  cycles per window. Both windows presented once per frame on frames 1–276
+  of 279 guest frames. Four startup presents were recorded at frame 0. The
+  trace recorded no present attempts during the final three frames as the
+  windows closed, and no `vk.skipped` or `vk.failed` events.
+- In earlier smoke runs, hiding the driver triggered native fallback and
+  preserved the Vulkan preference. OpenGL raster and Compute both booted.
+  A commercial DS ROM ran for 150 guest frames through software 3D and
+  Vulkan presentation.
+- An independent offscreen check using the production shaders and layout code
+  matched colors and orientation exactly across all rotations and screen
+  orders. Linear filtering and alpha blending matched within one RGB level.
+- In matched inactive-desktop runs at 512 × 768 with `IMMEDIATE`, validation
+  and implicit layers disabled, and no resize, median CPU time inside
+  `vkQueuePresentKHR` was 0.060 ms with one window. With two windows it was
+  0.021 ms for the primary and 4.133 ms for the secondary. Each window had
+  240 samples from guest frames 61–300. The frame limiter waited less, and
+  emulation stayed near 59.8261 fps. Keep this open for the scheduling phase
+  and compare on an active desktop before optimizing.
+
+The API trace measures CPU-side events. Remaining phase 1 checks include
+physical input-to-photon measurements, gameplay with audio, fullscreen,
+live backend switching, and real touch input.
+
+## End-of-frame baseline
+
+In [EmuThread::run](src/frontend/qt_sdl/EmuThread.cpp#L116), the frontend polls
 input, applies keys and touch, calls `RunFrame()`, checks pending saves and
 calls `drawScreen()`. Audio synchronization and the frame limiter already run
-[after drawing](src/frontend/qt_sdl/EmuThread.cpp#L379), before the next input
+[after drawing](src/frontend/qt_sdl/EmuThread.cpp#L409), before the next input
 sample. Measure those waits and keep them on that side of the input boundary.
 
 | Normal guest frame | Current behavior | Implication for the presenter |
 | --- | --- | --- |
 | Lines 0–191 | [Software rendering](src/GPU_Soft.cpp#L95) produces both screen rows. Accelerated rendering can batch unchanged ranges. | The final software row is available at the end of line 191. |
-| Line 192, VBlank | [GPU::StartScanline](src/GPU.cpp#L1270) handles interrupts, DMA, 3D state and the renderer's VBlank hook. [GLRenderer::VBlank](src/GPU_OpenGL.cpp#L615) records the last screen draws and capture work. | Both screens can be handed off after the final draw is recorded, with a GPU dependency for completion. |
-| Line 215, HBlank | [GPU::StartHBlank](src/GPU.cpp#L1163) starts the 3D scene for the next visible frame. | The current GL path issues this work before asking the host to display the current image. |
-| End of line 262 | [GPU::FinishFrame](src/GPU.cpp#L1185) swaps internal buffers. The frontend later [draws the screens](src/frontend/qt_sdl/EmuThread.cpp#L323). | Keep the internal swap here. Earlier host presentation needs a separate image handoff. |
+| Line 192, VBlank | [GPU::StartScanline](src/GPU.cpp#L1235) handles interrupts, DMA, 3D state and the renderer's VBlank hook. [GLRenderer::VBlank](src/GPU_OpenGL.cpp#L616) records the last screen draws and capture work. | Both screens can be handed off after the final draw is recorded, with a GPU dependency for completion. |
+| Line 215, HBlank | [GPU::StartHBlank](src/GPU.cpp#L1156) starts the 3D scene for the next visible frame. | The current GL path issues this work before asking the host to display the current image. |
+| End of line 262 | [GPU::FinishFrame](src/GPU.cpp#L1201) swaps internal buffers. The frontend later [draws the screens](src/frontend/qt_sdl/EmuThread.cpp#L353). | Keep the internal swap here. Earlier host presentation needs a separate image handoff. |
 
 The existing [software](src/GPU_Soft.cpp#L447) and
-[OpenGL](src/GPU_OpenGL.cpp#L915) framebuffer getters select the previous buffer
+[OpenGL](src/GPU_OpenGL.cpp#L918) framebuffer getters select the previous buffer
 until the internal swap. Calling the existing getter at line 192 would display
 an old frame. Guest scanlines also do not predict elapsed host milliseconds.
 Measure the time saved by changing submission order.
@@ -58,8 +127,8 @@ Measure the time saved by changing submission order.
 - Replace synchronous GUI waits in Vulkan lifecycle paths with requests and
   acknowledgments. Keep the window alive and the GUI message loop running until
   the renderer releases its surface. Windows Vulkan calls can send synchronous
-  messages to the owning thread. Exercise [window creation and teardown](src/frontend/qt_sdl/Window.cpp#L808)
-  and [video setting changes](src/frontend/qt_sdl/Window.cpp#L2288) explicitly.
+  messages to the owning thread. Exercise [window creation and teardown](src/frontend/qt_sdl/Window.cpp#L869)
+  and [video setting changes](src/frontend/qt_sdl/Window.cpp#L2376) explicitly.
 
 ### Pacing, presentation and synchronization
 
@@ -149,8 +218,8 @@ Keep GPU consumers on the GPU. For a mid-frame CPU read, submit the necessary
 prefix and copy, wait for that completion value and invalidate non-coherent
 host memory as needed. Merge partial CPU writes with existing data. Resolve
 pending captures before savestates and renderer changes. Compare against
-[the existing capture path](src/GPU_OpenGL.cpp#L635) and
-[VRAM synchronization](src/GPU.cpp#L1615).
+[the existing capture path](src/GPU_OpenGL.cpp#L636) and
+[VRAM synchronization](src/GPU.cpp#L1634).
 
 ## Implementation sequence
 
@@ -185,7 +254,7 @@ preset (60 Hz) separately. A fixed-refresh monitor need not run at either rate.
   alone cannot establish what reaches the panel. If composition dominates,
   benchmark a Vulkan-to-DXGI [flip-model](https://learn.microsoft.com/windows/win32/direct3ddxgi/for-best-performance--use-dxgi-flip-model)
   presenter before taking on its interop and synchronization costs.
-- **Measure photons.** Use a deterministic input-response test ROM and a wired
+- **Measure photons.** Use the deterministic input-response test ROM and a wired
   input trigger with a photodiode or high-speed camera. Sample the top,
   middle and bottom of the active screen. Report the earliest observed change
   and each fixed position separately because tearing changes which region
@@ -213,7 +282,7 @@ optical measurements deciding the result.
 Keep changes to guest input timing separate. Moving the input latch closer
 to VBlank might help software that reads input there, but can hurt active-line
 pollers. Reapplying touch can erase [DSi transition bits](src/DSi_SPI_TSC.cpp#L84),
-and [sleep mode](src/NDS.cpp#L940) can skip VBlank entirely. Require dedicated
+and [sleep mode](src/NDS.cpp#L941) can skip VBlank entirely. Require dedicated
 tests for interrupts, SPI transfers, wakeup, multiplayer and savestates.
 Do not assume that moving a poll alone saves a guest frame.
 

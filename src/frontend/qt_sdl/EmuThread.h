@@ -22,17 +22,18 @@
 #include <QThread>
 #include <QMutex>
 #include <QSemaphore>
-#include <QWaitCondition>
 #include <QQueue>
 #include <QVariant>
 
 #include <atomic>
+#include <memory>
 #include <variant>
 #include <optional>
 #include <list>
 
 #include "NDSCart.h"
 #include "GBACart.h"
+#include "GPU.h"
 
 namespace melonDS
 {
@@ -41,7 +42,7 @@ class NDS;
 
 class EmuInstance;
 class MainWindow;
-class ScreenPanelGL;
+class ScreenPanel;
 
 class EmuThread : public QThread
 {
@@ -53,6 +54,7 @@ public:
 
     void attachWindow(MainWindow* window);
     void detachWindow(MainWindow* window);
+    void attachPanel(ScreenPanel* panel);
 
     enum MessageType
     {
@@ -90,11 +92,10 @@ public:
     {
         MessageType type;
         QVariant param;
+        std::shared_ptr<QSemaphore> complete;
     };
 
-    void sendMessage(Message msg);
-    void waitMessage(int num = 1);
-    void waitAllMessages();
+    void sendMessage(Message msg, std::optional<MessageType> first = {});
 
     void sendMessage(MessageType type)
     {
@@ -134,11 +135,8 @@ public:
     void deinitContext(int win);
     void borrowGL();
     void returnGL();
-    void updateVideoSettings() { videoSettingsDirty = true; }
+    void updateVideoSettings();
     void updateVideoRenderer() { videoSettingsDirty = true; lastVideoRenderer = -1; }
-
-    QWaitCondition glBorrowCond;
-    QMutex glBorrowMutex;
 
 signals:
     void windowUpdate();
@@ -165,6 +163,13 @@ private:
 
     void updateRenderer();
     void compileShaders();
+    struct VideoConfig
+    {
+        int renderer = 0;
+        melonDS::RendererSettings settings {};
+    };
+    QMutex videoConfigMutex;
+    VideoConfig pendingVideo, video;
 
     enum EmuStatusKind
     {
@@ -186,12 +191,13 @@ private:
     QString msgError;
 
     QMutex msgMutex;
-    QSemaphore msgSemaphore;
+    bool exitRequested = false;
+    QSemaphore glReturned;
     QQueue<Message> msgQueue;
 
     EmuInstance* emuInstance;
 
-    int autoScreenSizing;
+    std::atomic<int> autoScreenSizing {0};
 
     int lastVideoRenderer = -1;
 
@@ -199,7 +205,7 @@ private:
 
     bool useOpenGL;
     int videoRenderer;
-    bool videoSettingsDirty;
+    std::atomic<bool> videoSettingsDirty {false};
 };
 
 #endif // EMUTHREAD_H

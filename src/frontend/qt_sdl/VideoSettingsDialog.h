@@ -34,8 +34,6 @@ public:
     explicit VideoSettingsDialog(QWidget* parent);
     ~VideoSettingsDialog();
 
-    bool UsesGL();
-
     static VideoSettingsDialog* currentDlg;
     static VideoSettingsDialog* openDlg(QWidget* parent)
     {
@@ -55,14 +53,14 @@ public:
     }
 
 signals:
-    void updateVideoSettings(bool glchange);
+    void updateVideoSettings(bool displayBackendChanged);
 
 private slots:
     void on_VideoSettingsDialog_accepted();
     void on_VideoSettingsDialog_rejected();
 
     void onChange3DRenderer(int renderer);
-    void on_cbGLDisplay_stateChanged(int state);
+    void on_cbxDisplayBackend_activated(int index);
     void on_cbVSync_stateChanged(int state);
     void on_sbVSyncInterval_valueChanged(int val);
 
@@ -72,8 +70,8 @@ private slots:
 
     void on_cbSoftwareThreaded_stateChanged(int state);
 private:
-    void setVsyncControlEnable(bool hasOGL);
-    void setEnabled();
+    void updateVSyncControls(bool hasOpenGL);
+    void updateControls();
 
     Ui::VideoSettingsDialog* ui;
     EmuInstance* emuInstance;
@@ -81,7 +79,8 @@ private:
     QButtonGroup* grp3DRenderer;
 
     int oldRenderer;
-    int oldGLDisplay;
+    bool oldGLDisplay;
+    bool oldVulkanDisplay;
     int oldVSync;
     int oldVSyncInterval;
     int oldSoftThreaded;

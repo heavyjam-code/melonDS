@@ -24,26 +24,25 @@
 #include "Config.h"
 #include "GPU.h"
 #include "main.h"
+#include "ScreenDisplayBackend.h"
 
 #include "VideoSettingsDialog.h"
 #include "ui_VideoSettingsDialog.h"
 
 
-inline bool VideoSettingsDialog::UsesGL()
-{
-    auto& cfg = emuInstance->getGlobalConfig();
-    return cfg.GetBool("Screen.UseGL") || (cfg.GetInt("3D.Renderer") != renderer3D_Software);
-}
-
 VideoSettingsDialog* VideoSettingsDialog::currentDlg = nullptr;
 
-void VideoSettingsDialog::setEnabled()
+void VideoSettingsDialog::updateControls()
 {
     auto& cfg = emuInstance->getGlobalConfig();
     int renderer = cfg.GetInt("3D.Renderer");
+    auto backend = GetScreenDisplayBackend(cfg);
 
     bool softwareRenderer = renderer == renderer3D_Software;
-    ui->cbGLDisplay->setEnabled(softwareRenderer);
+    ui->lblDisplayBackend->setEnabled(softwareRenderer);
+    ui->cbxDisplayBackend->setEnabled(softwareRenderer);
+    ui->cbxDisplayBackend->setCurrentIndex(ui->cbxDisplayBackend->findData(static_cast<int>(backend)));
+    updateVSyncControls(backend == ScreenDisplayBackend::OpenGL);
     ui->cbSoftwareThreaded->setEnabled(softwareRenderer);
     ui->cbxGLResolution->setEnabled(!softwareRenderer);
     ui->cbBetterPolygons->setEnabled(renderer == renderer3D_OpenGL);
@@ -60,6 +59,7 @@ VideoSettingsDialog::VideoSettingsDialog(QWidget* parent) : QDialog(parent), ui(
     auto& cfg = emuInstance->getGlobalConfig();
     oldRenderer = cfg.GetInt("3D.Renderer");
     oldGLDisplay = cfg.GetBool("Screen.UseGL");
+    oldVulkanDisplay = cfg.GetBool("Screen.UseVulkan");
     oldVSync = cfg.GetBool("Screen.VSync");
     oldVSyncInterval = cfg.GetInt("Screen.VSyncInterval");
     oldSoftThreaded = cfg.GetBool("3D.Soft.Threaded");
@@ -86,7 +86,12 @@ VideoSettingsDialog::VideoSettingsDialog(QWidget* parent) : QDialog(parent), ui(
     ui->rb3DCompute->setEnabled(false);
 #endif
 
-    ui->cbGLDisplay->setChecked(oldGLDisplay != 0);
+    ui->cbxDisplayBackend->addItem(tr("Native"), static_cast<int>(ScreenDisplayBackend::Native));
+    ui->cbxDisplayBackend->addItem(tr("OpenGL"), static_cast<int>(ScreenDisplayBackend::OpenGL));
+#ifdef VULKAN_ENABLED
+    ui->cbxDisplayBackend->addItem(tr("Vulkan (experimental)"), static_cast<int>(ScreenDisplayBackend::Vulkan));
+    ui->cbxDisplayBackend->setToolTip(tr("Vulkan is experimental on Windows. If Vulkan cannot start, melonDS uses the native display."));
+#endif
 
     ui->cbVSync->setChecked(oldVSync != 0);
     ui->sbVSyncInterval->setValue(oldVSyncInterval);
@@ -100,11 +105,7 @@ VideoSettingsDialog::VideoSettingsDialog(QWidget* parent) : QDialog(parent), ui(
     ui->cbBetterPolygons->setChecked(oldGLBetterPolygons != 0);
     ui->cbxComputeHiResCoords->setChecked(oldHiresCoordinates != 0);
 
-    if (!oldVSync)
-        ui->sbVSyncInterval->setEnabled(false);
-    setVsyncControlEnable(UsesGL());
-
-    setEnabled();
+    updateControls();
 }
 
 VideoSettingsDialog::~VideoSettingsDialog()
@@ -127,11 +128,11 @@ void VideoSettingsDialog::on_VideoSettingsDialog_rejected()
         return;
     }
 
-    bool old_gl = UsesGL();
-
     auto& cfg = emuInstance->getGlobalConfig();
+    auto previousBackend = GetScreenDisplayBackend(cfg);
     cfg.SetInt("3D.Renderer", oldRenderer);
     cfg.SetBool("Screen.UseGL", oldGLDisplay);
+    cfg.SetBool("Screen.UseVulkan", oldVulkanDisplay);
     cfg.SetBool("Screen.VSync", oldVSync);
     cfg.SetInt("Screen.VSyncInterval", oldVSyncInterval);
     cfg.SetBool("3D.Soft.Threaded", oldSoftThreaded);
@@ -139,48 +140,54 @@ void VideoSettingsDialog::on_VideoSettingsDialog_rejected()
     cfg.SetBool("3D.GL.BetterPolygons", oldGLBetterPolygons);
     cfg.SetBool("3D.GL.HiresCoordinates", oldHiresCoordinates);
 
-    emit updateVideoSettings(old_gl != UsesGL());
+    emit updateVideoSettings(previousBackend != GetScreenDisplayBackend(cfg));
 
     closeDlg();
 }
 
-void VideoSettingsDialog::setVsyncControlEnable(bool hasOGL)
+void VideoSettingsDialog::updateVSyncControls(bool hasOpenGL)
 {
-    ui->cbVSync->setEnabled(hasOGL);
-    ui->sbVSyncInterval->setEnabled(hasOGL);
+    bool hasVSyncInterval = hasOpenGL && ui->cbVSync->isChecked();
+    ui->cbVSync->setEnabled(hasOpenGL);
+    ui->lblVSyncInterval->setEnabled(hasVSyncInterval);
+    ui->sbVSyncInterval->setEnabled(hasVSyncInterval);
 }
 
 void VideoSettingsDialog::onChange3DRenderer(int renderer)
 {
-    bool old_gl = UsesGL();
-
     auto& cfg = emuInstance->getGlobalConfig();
+    auto previousBackend = GetScreenDisplayBackend(cfg);
     cfg.SetInt("3D.Renderer", renderer);
 
-    setEnabled();
+    updateControls();
 
-    emit updateVideoSettings(old_gl != UsesGL());
+    emit updateVideoSettings(previousBackend != GetScreenDisplayBackend(cfg));
 }
 
-void VideoSettingsDialog::on_cbGLDisplay_stateChanged(int state)
+void VideoSettingsDialog::on_cbxDisplayBackend_activated(int index)
 {
-    bool old_gl = UsesGL();
-
     auto& cfg = emuInstance->getGlobalConfig();
-    cfg.SetBool("Screen.UseGL", (state != 0));
+    auto previousBackend = GetScreenDisplayBackend(cfg);
+    auto backend = static_cast<ScreenDisplayBackend>(ui->cbxDisplayBackend->itemData(index).toInt());
+    if (backend == previousBackend)
+        return;
 
-    setVsyncControlEnable(UsesGL());
+#ifdef VULKAN_ENABLED
+    cfg.SetBool("Screen.UseVulkan", backend == ScreenDisplayBackend::Vulkan);
+#endif
+    if (backend != ScreenDisplayBackend::Vulkan)
+        cfg.SetBool("Screen.UseGL", backend == ScreenDisplayBackend::OpenGL);
 
-    emit updateVideoSettings(old_gl != UsesGL());
+    updateControls();
+
+    emit updateVideoSettings(previousBackend != GetScreenDisplayBackend(cfg));
 }
 
 void VideoSettingsDialog::on_cbVSync_stateChanged(int state)
 {
-    bool vsync = (state != 0);
-    ui->sbVSyncInterval->setEnabled(vsync);
-
     auto& cfg = emuInstance->getGlobalConfig();
-    cfg.SetBool("Screen.VSync", vsync);
+    cfg.SetBool("Screen.VSync", state != 0);
+    updateVSyncControls(GetScreenDisplayBackend(cfg) == ScreenDisplayBackend::OpenGL);
 
     emit updateVideoSettings(false);
 }
@@ -208,8 +215,6 @@ void VideoSettingsDialog::on_cbxGLResolution_currentIndexChanged(int idx)
 
     auto& cfg = emuInstance->getGlobalConfig();
     cfg.SetInt("3D.GL.ScaleFactor", idx+1);
-
-    setVsyncControlEnable(UsesGL());
 
     emit updateVideoSettings(false);
 }

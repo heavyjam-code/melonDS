@@ -127,6 +127,7 @@ void GPU::ResetVRAMCache() noexcept
 
 void GPU::Reset() noexcept
 {
+    HasCompletedFrame = false;
     ScreensEnabled = false;
     ScreenSwap = false;
 
@@ -200,6 +201,7 @@ void GPU::Reset() noexcept
 
 void GPU::Stop() noexcept
 {
+    HasCompletedFrame = false;
     Rend->Stop();
 }
 
@@ -304,6 +306,7 @@ void GPU::DoSavestate(Savestate* file) noexcept
 
     if (!file->Saving)
     {
+        HasCompletedFrame = false;
         ResetVRAMCache();
         OAMDirty = 0x3;
         PaletteDirty = 0x5F;
@@ -315,6 +318,7 @@ void GPU::DoSavestate(Savestate* file) noexcept
 
 void GPU::SetRenderer(std::unique_ptr<Renderer>&& renderer) noexcept
 {
+    HasCompletedFrame = false;
     SyncAllVRAMCaptures();
 
     bool good = false;
@@ -348,6 +352,16 @@ void GPU::SetRenderer(std::unique_ptr<Renderer>&& renderer) noexcept
 bool GPU::GetFramebuffers(void** top, void** bottom)
 {
     return Rend->GetFramebuffers(top, bottom);
+}
+
+bool GPU::GetSoftwareFrame(SoftwareFrame& frame) const noexcept
+{
+    frame = {};
+    if (!HasCompletedFrame || !Rend->GetSoftwareFrame(frame))
+        return false;
+
+    frame.id = FrameVersion;
+    return true;
 }
 
 
@@ -1187,6 +1201,8 @@ void GPU::StartHBlank(u32 line) noexcept
 void GPU::FinishFrame(u32 lines) noexcept
 {
     Rend->SwapBuffers();
+    ++FrameVersion;
+    HasCompletedFrame = true;
 
     TotalScanlines = lines;
 

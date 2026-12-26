@@ -31,3 +31,18 @@ from its top-left corner. All samples are inside solid color areas.
 | Top | (0.25, 0.125), (0.25, 0.5), (0.25, 0.875) | `#FF0000`, `#00FF00`, `#0000FF` |
 | Bottom | (0.125, 0.5), (0.34375, 0.5), (0.875, 0.5) | `#00FFFF`, `#FF00FF`, `#FFFF00` |
 | Both | (0.5, 0.125), (0.5, 0.5), (0.5, 0.875) | Released `#000000`, held `#FFFFFF` |
+
+## Host timing trace
+
+Set the output path before launching melonDS, then close it normally to save
+the buffered measurements. Use an existing parent directory for the CSV.
+
+```powershell
+$env:MELONDS_LATENCY_TRACE = "$env:TEMP/melonds-latency.csv"
+# Open the test ROM in melonDS, then close melonDS before running the analyzer.
+python tools/latency-trace.py "$env:MELONDS_LATENCY_TRACE"
+```
+
+The CSV records host timing for input, guest execution, native or OpenGL
+presentation, audio synchronization and frame limiting. Physical latency
+requires a synchronized input trigger and a camera or light sensor.

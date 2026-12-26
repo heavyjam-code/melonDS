@@ -29,12 +29,16 @@
 #include <fstream>
 
 #include <QDateTime>
+#include <QPointer>
 
 #include <zstd.h>
 #ifdef ARCHIVE_SUPPORT_ENABLED
 #include "ArchiveUtil.h"
 #endif
 #include "EmuInstance.h"
+#ifdef VULKAN_ENABLED
+#include "ScreenPanelVulkan.h"
+#endif
 #include "Config.h"
 #include "Platform.h"
 #include "Net.h"
@@ -156,9 +160,16 @@ EmuInstance::EmuInstance(int inst, bool startFullscreen) : deleting(false),
 EmuInstance::~EmuInstance()
 {
     deleting = true;
+    // Explicit instance teardown (LAN mode or application exit) can happen
+    // outside Qt's event loop. Stop drawing before closing the native windows.
+    // OpenGL contexts still need their normal emulation-thread deinitialization.
+    const bool stopFirst = mainWindow && !mainWindow->hasOpenGL();
+    if (stopFirst)
+        emuThread->emuExit();
     deleteAllWindows();
 
-    emuThread->emuExit();
+    if (!stopFirst)
+        emuThread->emuExit();
     emuThread->wait();
     delete emuThread;
     emuThread = nullptr;
@@ -208,6 +219,12 @@ void EmuInstance::createWindow(int id, bool startFullscreen)
     if (windowList[id])
         return;
 
+#ifdef VULKAN_ENABLED
+    VideoChange change;
+    if (change.deferIfDrawing(this, emuThread, [this, id, startFullscreen] { createWindow(id, startFullscreen); }))
+        return;
+#endif
+
     MainWindow* win = new MainWindow(id, this, startFullscreen, mainWindow ? mainWindow : topWindow);
     if (!topWindow) topWindow = win;
     if (!mainWindow) mainWindow = win;
@@ -215,6 +232,8 @@ void EmuInstance::createWindow(int id, bool startFullscreen)
     numWindows++;
 
     emuThread->attachWindow(win);
+    if (id == 0)
+        emuThread->updateVideoSettings();
 
     // if creating a secondary window, we may need to initialize its OpenGL context here
     if (win->hasOpenGL() && (id != 0))
@@ -238,6 +257,9 @@ void EmuInstance::deleteWindow(int id, bool close)
         emuThread->deinitContext(id);
 
     emuThread->detachWindow(win);
+#ifdef VULKAN_ENABLED
+    win->releaseVulkan();
+#endif
 
     windowList[id] = nullptr;
     numWindows--;
@@ -294,7 +316,12 @@ void EmuInstance::saveEnabledWindows()
 
 void EmuInstance::broadcastCommand(int cmd, QVariant param)
 {
-    broadcastInstanceCommand(cmd, param, instanceID);
+    // A pause hotkey can originate on any emulation thread. Serialize
+    // broadcasts on the GUI thread so two instances never wait on each other.
+    QMetaObject::invokeMethod(emuThread, [this, cmd, param = std::move(param)]() mutable
+    {
+        broadcastInstanceCommand(cmd, param, instanceID);
+    });
 }
 
 void EmuInstance::handleCommand(int cmd, QVariant& param)
@@ -335,11 +362,13 @@ void EmuInstance::osdAddMessage(unsigned int color, const char* fmt, ...)
     vsnprintf(msg, 256, fmt, args);
     va_end(args);
 
-    for (int i = 0; i < kMaxWindows; i++)
+    // Resolve the current panel on the GUI thread. A queued message may
+    // outlive the particular window or panel that was on screen at its source.
+    QMetaObject::invokeMethod(emuThread, [this, color, text = QByteArray(msg)]
     {
-        if (windowList[i])
-            windowList[i]->osdAddMessage(color, msg);
-    }
+        for (auto* window : windowList)
+            if (window) window->osdAddMessage(color, text.constData());
+    });
 }
 
 
@@ -374,8 +403,7 @@ void EmuInstance::emuStop(StopReason reason)
 
 bool EmuInstance::usesOpenGL()
 {
-    return globalCfg.GetBool("Screen.UseGL") ||
-           (globalCfg.GetInt("3D.Renderer") != renderer3D_Software);
+    return mainWindow && mainWindow->hasOpenGL();
 }
 
 void EmuInstance::initOpenGL(int win)
@@ -424,15 +452,52 @@ void EmuInstance::releaseGL()
 }
 
 
-void EmuInstance::drawScreen()
+#ifdef VULKAN_ENABLED
+bool EmuInstance::VideoChange::deferIfDrawing(EmuInstance* instance, QObject* target, std::function<void()> retry)
 {
-    for (int i = 0; i < kMaxWindows; i++)
+    QMutexLocker lock(&instance->drawMutex);
+    holds.push_back(std::make_shared<Hold>(instance->videoChanges));
+    if (!instance->drawing) return false;
+
+    // Leave the HWND alive and return to Qt until presentation is finished.
+    // Keep every instance already reserved for this change quiescent, too.
+    instance->afterDraw.emplace_back([pins = holds, target = QPointer<QObject>(target), retry = std::move(retry)]
     {
-        if (windowList[i])
-            windowList[i]->drawScreen();
-    }
+        if (target) retry();
+    });
+    return true;
 }
 
+EmuInstance::DrawGuard::DrawGuard(EmuInstance& instance) : instance(instance)
+{
+    QMutexLocker lock(&instance.drawMutex);
+    acquired = !instance.videoChanges->load();
+    if (acquired) instance.drawing = true;
+}
+
+EmuInstance::DrawGuard::~DrawGuard()
+{
+    if (!acquired) return;
+    QMutexLocker lock(&instance.drawMutex);
+    instance.drawing = false;
+    // Closing the last window can delete the EmuThread object inside the
+    // retry. Dispatch on the application, which outlives every window.
+    for (auto& retry : instance.afterDraw)
+        QMetaObject::invokeMethod(QCoreApplication::instance(), std::move(retry), Qt::QueuedConnection);
+    instance.afterDraw.clear();
+}
+
+#endif
+
+void EmuInstance::drawScreen()
+{
+#ifdef VULKAN_ENABLED
+    DrawGuard guard(*this);
+    if (!guard) return;
+#endif
+    for (auto* window : windowList)
+        if (window) window->drawScreen();
+}
 
 int EmuInstance::lastSep(const std::string& path)
 {

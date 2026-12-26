@@ -118,6 +118,12 @@ if (WIN32)
             target_link_libraries(melonDS PRIVATE SDL2::SDL2main)
         endif()
     endif()
+
+    option(ENABLE_VULKAN "Enable Vulkan presentation (needs the Vulkan headers and a GLSL compiler)" OFF)
+
+    if (ENABLE_VULKAN)
+        include(VulkanPresenter.cmake)
+    endif()
 elseif (APPLE)
     if (NOT USE_QT6)
         find_library(COCOA_LIB Cocoa)

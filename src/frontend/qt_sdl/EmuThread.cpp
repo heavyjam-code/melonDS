@@ -56,6 +56,10 @@
 
 #include "EmuInstance.h"
 
+#ifdef VULKAN_ENABLED
+#include <qt_windows.h>
+#endif
+
 using namespace melonDS;
 
 
@@ -75,7 +79,6 @@ void EmuThread::attachWindow(MainWindow* window)
     connect(this, SIGNAL(windowEmuStop()), window, SLOT(onEmuStop()));
     connect(this, SIGNAL(windowEmuPause(bool)), window, SLOT(onEmuPause(bool)));
     connect(this, SIGNAL(windowEmuReset()), window, SLOT(onEmuReset()));
-    connect(this, SIGNAL(autoScreenSizingChange(int)), window->panel, SLOT(onAutoScreenSizingChanged(int)));
     connect(this, SIGNAL(windowFullscreenToggle()), window, SLOT(onFullscreenToggled()));
     connect(this, SIGNAL(screenEmphasisToggle()), window, SLOT(onScreenEmphasisToggled()));
 
@@ -84,6 +87,12 @@ void EmuThread::attachWindow(MainWindow* window)
         connect(this, SIGNAL(windowLimitFPSChange()), window->actLimitFramerate, SLOT(trigger()));
         connect(this, SIGNAL(swapScreensToggle()), window->actScreenSwap, SLOT(trigger()));
     }
+}
+
+void EmuThread::attachPanel(ScreenPanel* panel)
+{
+    connect(this, SIGNAL(autoScreenSizingChange(int)), panel, SLOT(onAutoScreenSizingChanged(int)));
+    QMetaObject::invokeMethod(panel, "onAutoScreenSizingChanged", Q_ARG(int, autoScreenSizing.load()));
 }
 
 void EmuThread::detachWindow(MainWindow* window)
@@ -104,11 +113,32 @@ void EmuThread::detachWindow(MainWindow* window)
     }
 }
 
+void EmuThread::updateVideoSettings()
+{
+    // Read the mutable config on the GUI thread. The emulation thread
+    // adopts an entire configuration at one guest frame boundary.
+    auto& cfg = emuInstance->getGlobalConfig();
+    VideoConfig next;
+    next.renderer = cfg.GetInt("3D.Renderer");
+    next.settings = {
+        .ScaleFactor = cfg.GetInt("3D.GL.ScaleFactor"),
+        .Threaded = cfg.GetBool("3D.Soft.Threaded"),
+        .HiresCoordinates = cfg.GetBool("3D.GL.HiresCoordinates"),
+        .BetterPolygons = cfg.GetBool("3D.GL.BetterPolygons")
+    };
+    QMutexLocker lock(&videoConfigMutex);
+    pendingVideo = next;
+    videoSettingsDirty = true;
+}
+
 void EmuThread::run()
 {
     LatencyTrace::BindInstance(emuInstance->instanceID);
 
-    Config::Table& globalCfg = emuInstance->getGlobalConfig();
+    {
+        QMutexLocker lock(&videoConfigMutex);
+        video = pendingVideo;
+    }
     u32 mainScreenPos[3];
 
     //emuInstance->updateConsole();
@@ -119,14 +149,12 @@ void EmuThread::run()
     mainScreenPos[2] = 0;
     autoScreenSizing = 0;
 
-    //videoSettingsDirty = false;
-
     if (emuInstance->usesOpenGL())
     {
         emuInstance->initOpenGL(0);
 
         useOpenGL = true;
-        videoRenderer = globalCfg.GetInt("3D.Renderer");
+        videoRenderer = video.renderer;
     }
     else
     {
@@ -138,7 +166,7 @@ void EmuThread::run()
     videoSettingsDirty = true;
 
     u32 nframes = 0;
-    double perfCountsSec = 1.0 / SDL_GetPerformanceFrequency();
+    perfCountsSec = 1.0 / SDL_GetPerformanceFrequency();
     double lastTime = SDL_GetPerformanceCounter() * perfCountsSec;
     double frameLimitError = 0.0;
     double lastMeasureTime = lastTime;
@@ -236,13 +264,17 @@ void EmuThread::run()
                 emuInstance->makeCurrentGL();
 
             // update render settings if needed
-            if (videoSettingsDirty)
+            if (videoSettingsDirty.exchange(false))
             {
+                {
+                    QMutexLocker lock(&videoConfigMutex);
+                    video = pendingVideo;
+                }
                 emuInstance->renderLock.lock();
                 if (useOpenGL)
                 {
                     emuInstance->setVSyncGL(true);
-                    videoRenderer = globalCfg.GetInt("3D.Renderer");
+                    videoRenderer = video.renderer;
                 }
 #ifdef OGLRENDERER_ENABLED
                 else
@@ -253,16 +285,6 @@ void EmuThread::run()
 
                 updateRenderer();
 
-                switch (videoRenderer)
-                {
-                case renderer3D_Software:      LatencyTrace::Mark("video.renderer.software"); break;
-#ifdef OGLRENDERER_ENABLED
-                case renderer3D_OpenGL:        LatencyTrace::Mark("video.renderer.opengl"); break;
-                case renderer3D_OpenGLCompute: LatencyTrace::Mark("video.renderer.opengl_compute"); break;
-#endif
-                }
-
-                videoSettingsDirty = false;
                 emuInstance->renderLock.unlock();
             }
 
@@ -318,7 +340,8 @@ void EmuThread::run()
 
             // emulate
             u32 nlines;
-            if (emuInstance->nds->GPU.GetRenderer().NeedsShaderCompile())
+            const bool compilingShaders = emuInstance->nds->GPU.GetRenderer().NeedsShaderCompile();
+            if (compilingShaders)
             {
                 LatencyTrace::Mark("video.shader_compile.begin");
                 compileShaders();
@@ -479,34 +502,47 @@ void EmuThread::run()
     }
 }
 
-void EmuThread::sendMessage(Message msg)
+void EmuThread::sendMessage(Message msg, std::optional<MessageType> first)
 {
-    msgMutex.lock();
-    msgQueue.enqueue(msg);
-    msgMutex.unlock();
-}
+    // An emulation-thread hotkey must never satisfy an unrelated GUI wait.
+    // Only the last message in an atomic batch needs an acknowledgement.
+    if (QThread::currentThread() != this)
+        msg.complete = std::make_shared<QSemaphore>();
+    {
+        QMutexLocker lock(&msgMutex);
+        // Startup and teardown can deliver focus changes before the loop
+        // starts or after its final message. There is no receiver then.
+        if (!isRunning() || exitRequested) return;
+        if (msg.type == msg_Exit) exitRequested = true;
+        if (first) msgQueue.enqueue({.type = *first});
+        msgQueue.enqueue(msg);
+    }
+    if (!msg.complete) return;
 
-void EmuThread::waitMessage(int num)
-{
-    if (QThread::currentThread() == this) return;
-    msgSemaphore.acquire(num);
-}
-
-void EmuThread::waitAllMessages()
-{
-    if (QThread::currentThread() == this) return;
-    while (!msgQueue.empty())
-        msgSemaphore.acquire();
+#ifdef VULKAN_ENABLED
+    // Boot, save and pause still require a synchronous result. A Win32
+    // swapchain call can synchronously message the HWND owner while it waits.
+    // Service sent messages only, without re-entering queued Qt UI actions.
+    if (QThread::currentThread() == thread())
+    {
+        while (!msg.complete->tryAcquire(1, 1))
+        {
+            MSG message;
+            PeekMessageW(&message, nullptr, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
+        }
+        return;
+    }
+#endif
+    msg.complete->acquire();
 }
 
 void EmuThread::handleMessages()
 {
-    bool glborrow = false;
-
-    msgMutex.lock();
+    QMutexLocker lock(&msgMutex);
     while (!msgQueue.empty())
     {
         Message msg = msgQueue.dequeue();
+        lock.unlock();
         switch (msg.type)
         {
         case msg_Exit:
@@ -589,6 +625,14 @@ void EmuThread::handleMessages()
             break;
 
         case msg_DeInitGL:
+            // Drain captures and destroy any accelerated renderer while its
+            // primary context is still valid, including when switching paused.
+            if (msg.param.value<int>() == 0 && emuInstance->nds && lastVideoRenderer > renderer3D_Software)
+            {
+                emuInstance->makeCurrentGL();
+                videoRenderer = renderer3D_Software;
+                updateRenderer();
+            }
             emuInstance->deinitOpenGL(msg.param.value<int>());
             if (msg.param.value<int>() == 0)
                 useOpenGL = false;
@@ -596,7 +640,6 @@ void EmuThread::handleMessages()
 
         case msg_BorrowGL:
             emuInstance->releaseGL();
-            glborrow = true;
             break;
 
         case msg_BootROM:
@@ -687,15 +730,9 @@ void EmuThread::handleMessages()
             break;
         }
 
-        msgSemaphore.release();
-    }
-    msgMutex.unlock();
-
-    if (glborrow)
-    {
-        glBorrowMutex.lock();
-        glBorrowCond.wait(&glBorrowMutex);
-        glBorrowMutex.unlock();
+        if (msg.complete) msg.complete->release();
+        if (msg.type == msg_BorrowGL) glReturned.acquire();
+        lock.relock();
     }
 }
 
@@ -707,38 +744,31 @@ void EmuThread::changeWindowTitle(char* title)
 void EmuThread::initContext(int win)
 {
     sendMessage({.type = msg_InitGL, .param = win});
-    waitMessage();
 }
 
 void EmuThread::deinitContext(int win)
 {
     sendMessage({.type = msg_DeInitGL, .param = win});
-    waitMessage();
 }
 
 void EmuThread::borrowGL()
 {
     sendMessage(msg_BorrowGL);
-    waitMessage();
 }
 
 void EmuThread::returnGL()
 {
-    glBorrowMutex.lock();
-    glBorrowCond.wakeAll();
-    glBorrowMutex.unlock();
+    glReturned.release();
 }
 
 void EmuThread::emuRun()
 {
     sendMessage(msg_EmuRun);
-    waitMessage();
 }
 
 void EmuThread::emuPause(bool broadcast)
 {
     sendMessage(msg_EmuPause);
-    waitMessage();
 
     if (broadcast)
         emuInstance->broadcastCommand(InstCmd_Pause);
@@ -747,7 +777,6 @@ void EmuThread::emuPause(bool broadcast)
 void EmuThread::emuUnpause(bool broadcast)
 {
     sendMessage(msg_EmuUnpause);
-    waitMessage();
 
     if (broadcast)
         emuInstance->broadcastCommand(InstCmd_Unpause);
@@ -764,27 +793,23 @@ void EmuThread::emuTogglePause(bool broadcast)
 void EmuThread::emuStop(bool external)
 {
     sendMessage({.type = msg_EmuStop, .param = external});
-    waitMessage();
 }
 
 void EmuThread::emuExit()
 {
     sendMessage(msg_Exit);
-    waitAllMessages();
 }
 
 void EmuThread::emuFrameStep()
 {
-    if (emuPauseStack < emuPauseStackPauseThreshold)
-        sendMessage(msg_EmuPause);
-    sendMessage(msg_EmuFrameStep);
-    waitAllMessages();
+    std::optional<MessageType> first;
+    if (emuPauseStack < emuPauseStackPauseThreshold) first = msg_EmuPause;
+    sendMessage({.type = msg_EmuFrameStep}, first);
 }
 
 void EmuThread::emuReset()
 {
     sendMessage(msg_EmuReset);
-    waitMessage();
 }
 
 bool EmuThread::emuIsRunning()
@@ -800,7 +825,6 @@ bool EmuThread::emuIsActive()
 int EmuThread::bootROM(const QStringList& filename, QString& errorstr)
 {
     sendMessage({.type = msg_BootROM, .param = filename});
-    waitMessage();
     if (!msgResult)
     {
         errorstr = msgError;
@@ -808,7 +832,6 @@ int EmuThread::bootROM(const QStringList& filename, QString& errorstr)
     }
 
     sendMessage(msg_EmuRun);
-    waitMessage();
     errorstr = "";
     return msgResult;
 }
@@ -816,7 +839,6 @@ int EmuThread::bootROM(const QStringList& filename, QString& errorstr)
 int EmuThread::bootFirmware(QString& errorstr)
 {
     sendMessage(msg_BootFirmware);
-    waitMessage();
     if (!msgResult)
     {
         errorstr = msgError;
@@ -824,7 +846,6 @@ int EmuThread::bootFirmware(QString& errorstr)
     }
 
     sendMessage(msg_EmuRun);
-    waitMessage();
     errorstr = "";
     return msgResult;
 }
@@ -834,7 +855,6 @@ int EmuThread::insertCart(const QStringList& filename, bool gba, QString& errors
     MessageType msgtype = gba ? msg_InsertGBACart : msg_InsertCart;
 
     sendMessage({.type = msgtype, .param = filename});
-    waitMessage();
     errorstr = msgResult ? "" : msgError;
     return msgResult;
 }
@@ -842,13 +862,11 @@ int EmuThread::insertCart(const QStringList& filename, bool gba, QString& errors
 void EmuThread::ejectCart(bool gba)
 {
     sendMessage(gba ? msg_EjectGBACart : msg_EjectCart);
-    waitMessage();
 }
 
 int EmuThread::insertGBAAddon(int type, QString& errorstr)
 {
     sendMessage({.type = msg_InsertGBAAddon, .param = type});
-    waitMessage();
     errorstr = msgResult ? "" : msgError;
     return msgResult;
 }
@@ -856,69 +874,63 @@ int EmuThread::insertGBAAddon(int type, QString& errorstr)
 int EmuThread::saveState(const QString& filename)
 {
     sendMessage({.type = msg_SaveState, .param = filename});
-    waitMessage();
     return msgResult;
 }
 
 int EmuThread::loadState(const QString& filename)
 {
     sendMessage({.type = msg_LoadState, .param = filename});
-    waitMessage();
     return msgResult;
 }
 
 int EmuThread::undoStateLoad()
 {
     sendMessage(msg_UndoStateLoad);
-    waitMessage();
     return msgResult;
 }
 
 int EmuThread::importSavefile(const QString& filename)
 {
-    sendMessage(msg_EmuReset);
-    sendMessage({.type = msg_ImportSavefile, .param = filename});
-    waitMessage(2);
+    sendMessage({.type = msg_ImportSavefile, .param = filename}, msg_EmuReset);
     return msgResult;
 }
 
 void EmuThread::enableCheats(bool enable)
 {
     sendMessage({.type = msg_EnableCheats, .param = enable});
-    waitMessage();
 }
 
 void EmuThread::updateRenderer()
 {
     auto nds = emuInstance->nds;
-
     if (videoRenderer != lastVideoRenderer)
     {
         switch (videoRenderer)
         {
-            case renderer3D_Software:
-                nds->SetRenderer(std::make_unique<SoftRenderer>(*nds));
-                break;
-            case renderer3D_OpenGL:
-                nds->SetRenderer(std::make_unique<GLRenderer>(*nds, false));
-                break;
-            case renderer3D_OpenGLCompute:
-                nds->SetRenderer(std::make_unique<GLRenderer>(*nds, true));
-                break;
-            default: __builtin_unreachable();
+        case renderer3D_Software:
+            nds->SetRenderer(std::make_unique<SoftRenderer>(*nds));
+            break;
+#ifdef OGLRENDERER_ENABLED
+        case renderer3D_OpenGL:
+            nds->SetRenderer(std::make_unique<GLRenderer>(*nds, false));
+            break;
+        case renderer3D_OpenGLCompute:
+            nds->SetRenderer(std::make_unique<GLRenderer>(*nds, true));
+            break;
+#endif
+        default: __builtin_unreachable();
         }
     }
     lastVideoRenderer = videoRenderer;
-
-    auto& cfg = emuInstance->getGlobalConfig();
-    melonDS::RendererSettings settings = {
-        .ScaleFactor = cfg.GetInt("3D.GL.ScaleFactor"),
-        .Threaded = cfg.GetBool("3D.Soft.Threaded"),
-        .HiresCoordinates = cfg.GetBool("3D.GL.HiresCoordinates"),
-        .BetterPolygons = cfg.GetBool("3D.GL.BetterPolygons")
-    };
-
-    nds->GetRenderer().SetRenderSettings(settings);
+    nds->GetRenderer().SetRenderSettings(video.settings);
+    switch (videoRenderer)
+    {
+    case renderer3D_Software:      LatencyTrace::Mark("video.renderer.software"); break;
+#ifdef OGLRENDERER_ENABLED
+    case renderer3D_OpenGL:        LatencyTrace::Mark("video.renderer.opengl"); break;
+    case renderer3D_OpenGLCompute: LatencyTrace::Mark("video.renderer.opengl_compute"); break;
+#endif
+    }
 }
 
 void EmuThread::compileShaders()

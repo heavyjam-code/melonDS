@@ -24,6 +24,7 @@
 #include "GPU2D.h"
 #include "GPU3D.h"
 #include "NonStupidBitfield.h"
+#include "SoftwareFrame.h"
 
 namespace melonDS
 {
@@ -73,6 +74,9 @@ public:
     // false -> this renderer doesn't use RAM framebuffers
     //          - values are renderer-specific (ie. OpenGL texture handle)
     bool GetFramebuffers(void** top, void** bottom);
+
+    // Returns the latest completed software frame, or clears the view if unavailable.
+    bool GetSoftwareFrame(SoftwareFrame& frame) const noexcept;
 
     u8* GetUniqueBankPtr(u32 mask, u32 offset) noexcept;
     const u8* GetUniqueBankPtr(u32 mask, u32 offset) const noexcept;
@@ -805,6 +809,8 @@ private:
     u16 VMatch[2] {};
 
     std::unique_ptr<Renderer> Rend = nullptr;
+    u64 FrameVersion = 0;
+    bool HasCompletedFrame = false;
 
     u16 VRAMCaptureBlockFlags[16];
 
@@ -866,6 +872,10 @@ public:
     virtual void ShaderCompileStep(int& current, int& count) {}
 
 protected:
+    friend class melonDS::GPU;
+
+    virtual bool GetSoftwareFrame(SoftwareFrame&) const noexcept { return false; }
+
     melonDS::GPU& GPU;
 
     int BackBuffer;

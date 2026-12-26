@@ -19,6 +19,7 @@
 #ifndef EMUINSTANCE_H
 #define EMUINSTANCE_H
 
+#include <atomic>
 #include <SDL2/SDL.h>
 
 #include "Platform.h"
@@ -28,6 +29,9 @@
 #include "Window.h"
 #include "Config.h"
 #include "SaveManager.h"
+#ifdef VULKAN_ENABLED
+#include "VulkanPresenter.h"
+#endif
 
 const int kMaxWindows = 4;
 
@@ -124,6 +128,38 @@ public:
     void releaseGL();
 
     void drawScreen();
+
+#ifdef VULKAN_ENABLED
+    class DrawGuard
+    {
+    public:
+        explicit DrawGuard(EmuInstance& instance);
+        DrawGuard(const DrawGuard&) = delete;
+        ~DrawGuard();
+        explicit operator bool() const { return acquired; }
+
+    private:
+        EmuInstance& instance;
+        bool acquired;
+    };
+
+    // A GUI change can affect multiple instances, including child windows.
+    // Hold off further draws until the change (or its deferred retry) finishes.
+    class VideoChange
+    {
+    public:
+        bool deferIfDrawing(EmuInstance* instance, QObject* target, std::function<void()> retry);
+
+    private:
+        struct Hold
+        {
+            explicit Hold(std::shared_ptr<std::atomic<int>> count) : count(std::move(count)) { ++*this->count; }
+            ~Hold() { --*count; }
+            std::shared_ptr<std::atomic<int>> count;
+        };
+        std::vector<std::shared_ptr<Hold>> holds;
+    };
+#endif
 
     // return: empty string = setup OK, non-empty = error message
     QString verifySetup();
@@ -270,6 +306,17 @@ private:
     MainWindow* mainWindow;
     MainWindow* windowList[kMaxWindows];
     int numWindows;
+
+#ifdef VULKAN_ENABLED
+    std::weak_ptr<VulkanPresenter::Device> vulkanDevice;
+    // Renderer submissions during guest execution share the presentation
+    // device with panel creation/destruction, even outside a draw callback.
+    QMutex vulkanRenderMutex;
+    QMutex drawMutex;
+    bool drawing = false;
+    std::shared_ptr<std::atomic<int>> videoChanges = std::make_shared<std::atomic<int>>(0);
+    std::vector<std::function<void()>> afterDraw;
+#endif
 
     Config::Table globalCfg;
     Config::Table localCfg;

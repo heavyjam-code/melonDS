@@ -26,7 +26,7 @@ namespace melonDS
 SoftRenderer::SoftRenderer(melonDS::NDS& nds)
     : Renderer(nds.GPU)
 {
-    const size_t len = 256 * 192;
+    const size_t len = SoftwareFrame::Width * SoftwareFrame::Height;
     Framebuffer[0][0] = new u32[len];
     Framebuffer[0][1] = new u32[len];
     Framebuffer[1][0] = new u32[len];
@@ -48,7 +48,7 @@ SoftRenderer::~SoftRenderer()
 
 void SoftRenderer::Reset()
 {
-    const size_t len = 256 * 192 * sizeof(u32);
+    const size_t len = SoftwareFrame::StrideBytes * SoftwareFrame::Height;
     memset(Framebuffer[0][0], 0, len);
     memset(Framebuffer[0][1], 0, len);
     memset(Framebuffer[1][0], 0, len);
@@ -62,7 +62,7 @@ void SoftRenderer::Reset()
 void SoftRenderer::Stop()
 {
     // clear framebuffers to black
-    const size_t len = 256 * 192 * sizeof(u32);
+    const size_t len = SoftwareFrame::StrideBytes * SoftwareFrame::Height;
     memset(Framebuffer[0][0], 0, len);
     memset(Framebuffer[0][1], 0, len);
     memset(Framebuffer[1][0], 0, len);
@@ -446,9 +446,17 @@ void SoftRenderer::ExpandColor(u32* dst)
 
 bool SoftRenderer::GetFramebuffers(void** top, void** bottom)
 {
-    int frontbuf = BackBuffer ^ 1;
-    *top = Framebuffer[frontbuf][0];
-    *bottom = Framebuffer[frontbuf][1];
+    const auto* front = GetFrontBuffer();
+    *top = front[0];
+    *bottom = front[1];
+    return true;
+}
+
+bool SoftRenderer::GetSoftwareFrame(SoftwareFrame& frame) const noexcept
+{
+    const auto* front = GetFrontBuffer();
+    frame.planes[0] = front[0];
+    frame.planes[1] = front[1];
     return true;
 }
 
