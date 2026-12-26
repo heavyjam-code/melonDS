@@ -73,22 +73,22 @@ void SoftRenderer::Stop()
 void SoftRenderer::PreSavestate()
 {
     auto rend3d = dynamic_cast<SoftRenderer3D*>(Rend3D.get());
-    if (rend3d->IsThreaded())
+    if (rend3d && rend3d->IsThreaded())
         rend3d->SetupRenderThread();
 }
 
 void SoftRenderer::PostSavestate()
 {
     auto rend3d = dynamic_cast<SoftRenderer3D*>(Rend3D.get());
-    if (rend3d->IsThreaded())
+    if (rend3d && rend3d->IsThreaded())
         rend3d->EnableRenderThread();
 }
 
 
 void SoftRenderer::SetRenderSettings(RendererSettings& settings)
 {
-    auto rend3d = dynamic_cast<SoftRenderer3D*>(Rend3D.get());
-    rend3d->SetThreaded(settings.Threaded);
+    if (auto* rend3d = dynamic_cast<SoftRenderer3D*>(Rend3D.get()))
+        rend3d->SetThreaded(settings.Threaded);
 }
 
 
@@ -274,8 +274,10 @@ void SoftRenderer::DoCapture(u32 line)
         return;
 
     u16* dst = (u16*)GPU.VRAM[dstvram];
-    u32 dstaddr = (((captureCnt >> 18) & 0x3) << 14) + (line * width);
-    dst += (dstaddr & 0xFFFF);
+    // The display-capture address wraps within the selected 128 KiB bank.
+    // Dirty tracking must use the same wrapped offset as the actual store.
+    u32 dstaddr = ((((captureCnt >> 18) & 0x3) << 14) + (line * width)) & 0xFFFF;
+    dst += dstaddr;
 
     u32* srcA;
     if (captureCnt & (1<<24))

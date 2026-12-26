@@ -110,6 +110,7 @@ VideoSettingsDialog::VideoSettingsDialog(QWidget* parent) : QDialog(parent), ui(
     };
     bindVulkanOption(ui->cbVulkanEarlyPresent, "Screen.VulkanEarlyPresent", oldVulkanEarlyPresent);
     bindVulkanOption(ui->cbVulkanFramePacing, "Screen.VulkanFramePacing", oldVulkanFramePacing);
+    bindVulkanOption(ui->cbVulkan2D, "Screen.Vulkan2D", oldVulkan2D);
 
     ui->cbVSync->setChecked(oldVSync != 0);
     ui->sbVSyncInterval->setValue(oldVSyncInterval);
@@ -153,6 +154,7 @@ void VideoSettingsDialog::on_VideoSettingsDialog_rejected()
     cfg.SetBool("Screen.UseVulkan", oldVulkanDisplay);
     cfg.SetBool("Screen.VulkanEarlyPresent", oldVulkanEarlyPresent);
     cfg.SetBool("Screen.VulkanFramePacing", oldVulkanFramePacing);
+    cfg.SetBool("Screen.Vulkan2D", oldVulkan2D);
     cfg.SetBool("Screen.VSync", oldVSync);
     cfg.SetInt("Screen.VSyncInterval", oldVSyncInterval);
     cfg.SetBool("3D.Soft.Threaded", oldSoftThreaded);

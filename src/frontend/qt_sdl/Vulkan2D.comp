@@ -1,0 +1,333 @@
+/*
+    Copyright 2016-2026 melonDS team
+
+    This file is part of melonDS.
+
+    melonDS is free software: you can redistribute it and/or modify it under
+    the terms of the GNU General Public License as published by the Free
+    Software Foundation, either version 3 of the License, or (at your option)
+    any later version.
+
+    melonDS is distributed in the hope that it will be useful, but WITHOUT ANY
+    WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+    FOR A PARTICULAR PURPOSE. See the GNU General Public License for more details.
+
+    You should have received a copy of the GNU General Public License along
+    with melonDS. If not, see http://www.gnu.org/licenses/.
+*/
+
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "Vulkan2DState.h"
+
+layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 0) readonly buffer LineData
+{
+    Scanline2D lines[VK2D_LINES];
+    uint vram[];
+};
+layout(set = 0, binding = 1, r32ui) writeonly uniform uimage2DArray screens;
+
+#define L lines[gl_GlobalInvocationID.y]
+#define ENGINE (gl_GlobalInvocationID.y & 1u)
+
+uint halfword(uint data, uint index)
+{
+    return (data >> ((index & 1u) * 16u)) & 65535u;
+}
+
+// The A/B flattened BG address spaces wrap at different boundaries. Extended
+// palettes occupy separate pages and must not be masked down to the BG size.
+uint pageWord(uint addr)
+{
+    uint offset = L.pages[addr / VK2D_PAGE_BYTES];
+    return vram[offset + ((addr & (VK2D_PAGE_BYTES - 1u)) >> 2)];
+}
+
+uint bgByte(uint addr)
+{
+    addr &= ENGINE == 0u ? 0x7ffffu : 0x1ffffu;
+    return (pageWord(addr) >> ((addr & 3u) * 8u)) & 255u;
+}
+
+uint bgHalf(uint addr)
+{
+    addr &= ENGINE == 0u ? 0x7ffffu : 0x1ffffu;
+    return halfword(pageWord(addr), addr >> 1);
+}
+
+uint paletteColor(uint index)
+{
+    return halfword(L.palette[index >> 1], index);
+}
+
+uint extColor(uint basePage, uint index)
+{
+    return halfword(pageWord(basePage * VK2D_PAGE_BYTES + index * 2u), index);
+}
+
+// Palette bit 15 supplies the low green bit. Direct colors use it for opacity.
+uint expand555(uint value)
+{
+    return ((value & 31u) << 1) | ((value & 0x3e0u) << 4) |
+           ((value & 0x7c00u) << 7) | ((value & 0x8000u) >> 7);
+}
+
+uint windowMask(uint x, uint obj)
+{
+    if ((L.display & 0xe000u) == 0u)
+        return 63u;
+    uint which = ((L.display & 0x8000u) != 0u && (obj & (1u << 21)) != 0u) ? 3u : 2u;
+    for (int i = 1; i >= 0; --i)
+    {
+        uint win = L.windows[i];
+        if ((L.display & (0x2000u << i)) == 0u || (win & 0x10000u) == 0u)
+            continue;
+
+        uint left = win & 255u, right = (win >> 8) & 255u;
+        // Horizontal latches persist across scanlines. The end comparator
+        // takes priority when both coordinates are equal.
+        bool inside = (win & 0x20000u) != 0u;
+        if (x >= min(left, right))
+            inside = left > right ? x >= left : x < right;
+        if (inside)
+            which = uint(i);
+    }
+    return (L.winMasks >> (which * 8u)) & 63u;
+}
+
+uint fetchTile(uint tile, uint base, uint x, uint y, bool eightBit, uint slot, bool ext)
+{
+    x = (x & 7u) ^ ((tile & 0x400u) != 0u ? 7u : 0u);
+    y = (y & 7u) ^ ((tile & 0x800u) != 0u ? 7u : 0u);
+    uint offset = ((tile & 1023u) * 64u) + (y * 8u) + x;
+    uint index;
+    if (eightBit)
+        index = bgByte(base + offset);
+    else
+        index = (bgByte(base + (offset >> 1)) >> ((x & 1u) * 4u)) & 15u;
+    if (index == 0u)
+        return 0u;
+
+    if (!eightBit)
+        index += (tile >> 12) * 16u;
+    if (eightBit && ext)
+        return extColor(VK2D_BG_PALETTE_PAGE, slot * 4096u + (tile >> 12) * 256u + index) | 0x10000u;
+    return paletteColor(index) | 0x10000u;
+}
+
+// RGB555, with bit 16 distinguishing opaque black from a transparent texel.
+uint background(uint bg, uint x, uint mode)
+{
+    uint cnt = L.bgCnt[bg];
+    bool mosaic = (cnt & 64u) != 0u;
+    if (mosaic)
+        x -= x % (1u + L.bgMosaicX);
+    uint base = (cnt & 0x3cu) << 12;
+    uint map = (cnt & 0x1f00u) << 3;
+    if (ENGINE == 0u)
+    {
+        base += (L.display & 0x07000000u) >> 8;
+        map += (L.display & 0x38000000u) >> 11;
+    }
+    bool ext = (L.display & 0x40000000u) != 0u;
+    bool largeBG = mode == 6u;
+    bool extended = (bg == 3u && mode >= 3u) || (bg == 2u && mode == 5u);
+    bool affine = (bg == 3u && mode >= 1u) || (bg == 2u && (mode == 2u || mode == 4u));
+
+    if (!largeBG && !extended && !affine)
+    {
+        uint tx = x + L.bgX[bg];
+        uint ty = L.bgY[bg] + (mosaic ? L.bgMosaicLine : L.vcount);
+        bool wide = (cnt & 0x4000u) != 0u;
+        map += ((ty & 0xf8u) << 3) + ((tx & 0xf8u) >> 2);
+        if (wide)
+            map += (tx & 256u) << 3;
+        if ((cnt & 0x8000u) != 0u)
+            map += (ty & 256u) << (wide ? 4u : 3u);
+        uint slot = bg < 2u && (cnt & 0x2000u) != 0u ? bg + 2u : bg;
+        return fetchTile(bgHalf(map), base, tx, ty, (cnt & 128u) != 0u, slot, ext);
+    }
+
+    // Work in unsigned 24.8 fixed point. Wrapped negative coordinates are
+    // rejected by the same unsigned test as coordinates beyond the far edge.
+    uint tx = (L.refX[bg - 2u] + x * L.rotA[bg - 2u]) >> 8;
+    uint ty = (L.refY[bg - 2u] + x * L.rotC[bg - 2u]) >> 8;
+    uint size = cnt >> 14;
+    bool bitmap = largeBG || (extended && (cnt & 128u) != 0u);
+    uint width = 128u << size, height = width;
+    if (largeBG)
+    {
+        width = size == 1u ? 1024u : 512u;
+        height = size == 0u ? 1024u : size == 2u ? 256u : 512u;
+    }
+    else if (bitmap)
+    {
+        width = min(width, 512u);
+        height = size == 2u ? 256u : width;
+    }
+    if ((cnt & 0x2000u) == 0u && (tx >= width || ty >= height))
+        return 0u;
+    tx &= width - 1u;
+    ty &= height - 1u;
+
+    if (bitmap)
+    {
+        uint address = largeBG ? 0u : ((cnt & 0x1f00u) << 6);
+        uint offset = ty * width + tx;
+        if (!largeBG && (cnt & 4u) != 0u)
+        {
+            uint color = bgHalf(address + offset * 2u);
+            return (color & 0x8000u) != 0u ? (color & 0x7fffu) | 0x10000u : 0u;
+        }
+        uint index = bgByte(address + offset);
+        return index == 0u ? 0u : paletteColor(index) | 0x10000u;
+    }
+    uint cell = (ty >> 3) * (width >> 3) + (tx >> 3);
+    uint tile = extended ? bgHalf(map + cell * 2u) : bgByte(map + cell);
+    return fetchTile(tile, base, tx, ty, true, bg, extended && ext);
+}
+
+uint spriteColor(uint pixel)
+{
+    uint color;
+    if ((pixel & 0x8000u) != 0u)
+        color = pixel & 0x7fffu;
+    else if ((pixel & 0x1000u) != 0u)
+        color = paletteColor(256u + (pixel & 255u));
+    else
+        color = extColor(VK2D_OBJ_PALETTE_PAGE, pixel & 4095u);
+    return expand555(color) | (pixel & 0xff000000u);
+}
+
+uvec3 rgb(uint color)
+{
+    return uvec3(color, color >> 8, color >> 16) & 63u;
+}
+
+uvec3 effect(uint top, uint lower, uint mask)
+{
+    uint f = top >> 24, g = lower >> 24;
+    uint first = (f & 128u) != 0u ? 16u : (f & 64u) != 0u ? 1u : f;
+    uint second = (g & 128u) != 0u ? 16u : (g & 64u) != 0u ? 1u : g;
+    bool target = (L.blend & (second << 8)) != 0u;
+    uvec3 a = rgb(top), b = rgb(lower);
+    uint eva = L.eva, evb = L.evb;
+    if (target && (f & 128u) != 0u)
+    {
+        // Semi-transparent sprites and bitmap OBJ override the window's
+        // effects bit when the second target is enabled.
+        if ((f & 64u) != 0u)
+        {
+            eva = f & 31u;
+            evb = 16u - eva;
+        }
+    }
+    else if (target && (f & 64u) != 0u)
+    {
+        uint alpha = (f & 31u) + 1u;
+        return (a * alpha + b * (32u - alpha) + 16u) >> 5;
+    }
+    else
+    {
+        if ((L.blend & first) == 0u || (mask & 32u) == 0u)
+            return a;
+        uint blendMode = (L.blend >> 6) & 3u;
+        if (blendMode == 2u)
+            return a + (((63u - a) * L.evy + 8u) >> 4);
+        if (blendMode == 3u)
+            return a - ((a * L.evy + 7u) >> 4);
+        if (!target || blendMode != 1u)
+            return a;
+    }
+    return min((a * eva + b * evb + 8u) >> 4, uvec3(63u));
+}
+
+uvec3 compose(uint x)
+{
+    if ((L.enabled & 1u) == 0u)
+        return uvec3(ENGINE == 0u ? 0u : 63u);
+    if (L.forcedBlank != 0u)
+        return uvec3(63u);
+
+    uint obj = L.obj[x];
+    uint mask = windowMask(x, obj);
+    uint visible = L.layers & mask;
+    uint mode = L.display & 7u;
+    uint top = expand555(paletteColor(0u)) | 0x20000000u;
+    uint lower = 0u;
+    // A lower key wins. OBJ is in front of BG0 at equal priority.
+    uint firstKey = 255u, secondKey = 256u;
+    if ((visible & 16u) != 0u && (obj & (1u << 18)) != 0u)
+    {
+        lower = top;
+        secondKey = firstKey;
+        top = spriteColor(obj);
+        firstKey = ((obj >> 16) & 3u) * 8u;
+    }
+    bool use3D = ENGINE == 0u && (L.display & 8u) != 0u;
+    if (mode == 6u)
+        visible &= use3D ? 5u : 4u;
+    if (mode == 7u)
+        visible &= 3u;
+
+    for (uint bg = 0u; bg < 4u; ++bg)
+    {
+        uint key = (L.bgCnt[bg] & 3u) * 8u + bg + 1u;
+        if ((visible & (1u << bg)) == 0u || key >= secondKey)
+            continue;
+        uint color;
+        if (bg == 0u && use3D)
+        {
+            color = L.source[x];
+            if ((color >> 24) == 0u)
+                continue;
+            color |= 0x40000000u;
+        }
+        else
+        {
+            uint texel = background(bg, x, mode);
+            if (texel == 0u)
+                continue;
+            color = expand555(texel) | (0x01000000u << bg);
+        }
+        if (key < firstKey)
+        {
+            secondKey = firstKey;
+            lower = top;
+            firstKey = key;
+            top = color;
+        }
+        else
+        {
+            secondKey = key;
+            lower = color;
+        }
+    }
+    return effect(top, lower, mask);
+}
+
+void main()
+{
+    uint x = gl_GlobalInvocationID.x;
+    uint displayMode = (L.display >> 16) & (ENGINE == 0u ? 3u : 1u);
+    uvec3 color = uvec3(63u);
+    if ((L.enabled & 2u) == 0u)
+        color = uvec3(0u);
+    else if (displayMode != 0u)
+    {
+        if (displayMode == 1u)
+            color = compose(x);
+        else
+            color = rgb(expand555(halfword(L.source[x >> 1], x) & 0x7fffu));
+
+        uint factor = min(L.brightness & 31u, 16u);
+        if ((L.brightness >> 14) == 1u)
+            color += ((63u - color) * factor) >> 4;
+        if ((L.brightness >> 14) == 2u)
+            color -= (color * factor + 15u) >> 4;
+    }
+    color = (color << 2) | (color >> 4);
+    uint bgra = 0xff000000u | (color.r << 16) | (color.g << 8) | color.b;
+    imageStore(screens, ivec3(x, L.row, L.screen), uvec4(bgra));
+}

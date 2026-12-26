@@ -52,6 +52,16 @@
         </property>
        </widget>
       </item>
+      <item row="2" column="0">
+       <widget class="QCheckBox" name="cbVulkan2D">
+        <property name="text">
+         <string>Vulkan 2D</string>
+        </property>
+        <property name="toolTip">
+         <string>Render DS 2D graphics on the GPU at native resolution using experimental Vulkan pipelines.</string>
+        </property>
+       </widget>
+      </item>
      </layout>
     </widget>
    </item>
@@ -254,6 +264,7 @@
   <tabstop>cbxComputeHiResCoords</tabstop>
   <tabstop>cbVulkanEarlyPresent</tabstop>
   <tabstop>cbVulkanFramePacing</tabstop>
+  <tabstop>cbVulkan2D</tabstop>
  </tabstops>
  <resources/>
  <connections>

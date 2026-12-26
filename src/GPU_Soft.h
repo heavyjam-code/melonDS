@@ -56,18 +56,22 @@ private:
     friend class SoftRenderer3D;
 
     bool GetSoftwareFrame(SoftwareFrame& frame) const noexcept override;
-    bool GetDrawingSoftwareFrame(SoftwareFrame& frame) const noexcept override;
 
     u32* const* GetFrontBuffer() const noexcept { return Framebuffer[BackBuffer ^ 1]; }
     u32* Framebuffer[2][2];
 
+protected:
+    bool GetDrawingSoftwareFrame(SoftwareFrame& frame) const noexcept override;
+    // A scanline backend may share the software display-capture unit and the
+    // CPU-visible double buffer. Capture consumes the unbrightened 2D output.
+    u32* DrawingPlane(unsigned index) noexcept { return Framebuffer[BackBuffer][index]; }
     u32* Output3D;
     alignas(8) u32 Output2D[2][256];
+    void DoCapture(u32 line);
 
+private:
     void DrawScanlineA(u32 line, u32* dst);
     void DrawScanlineB(u32 line, u32* dst);
-
-    void DoCapture(u32 line);
 
     void ApplyMasterBrightness(u16 regval, u32* dst);
     void ExpandColor(u32* dst);

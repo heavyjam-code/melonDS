@@ -37,6 +37,12 @@ public:
     void VBlank() override {}
     void VBlankEnd() override {};
 
+    // OBJ evaluation runs one line ahead. The resulting indexed pixels retain
+    // their priorities and blend flags until the display line samples palettes.
+    const u32* SpritePixels() const noexcept { return OBJLine; }
+    const u8* SpriteWindow() const noexcept { return OBJWindow; }
+    void ApplySpriteMosaicX();
+
 private:
     SoftRenderer& Parent;
 
@@ -92,7 +98,6 @@ private:
     template<bool mosaic> void DrawBG_Extended(u32 line, u32 bgnum);
     template<bool mosaic> void DrawBG_Large(u32 line);
 
-    void ApplySpriteMosaicX();
     void InterleaveSprites(u32 prio);
     template<bool window> void DrawSpritePixel(int color, u32 pixelattr, s32 xpos);
     template<bool window> void DrawSprite_Rotscale(u32 num, u32 boundwidth, u32 boundheight, u32 width, u32 height, s32 xpos, s32 ypos);

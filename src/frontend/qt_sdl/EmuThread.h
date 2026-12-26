@@ -171,6 +171,7 @@ private:
         bool vulkan = false;
         bool early = false;
         bool pacing = false;
+        int vulkanLevel = 0;
 #endif
     };
     QMutex videoConfigMutex;
@@ -181,6 +182,9 @@ private:
     void prepareVideoFrame();
     melonDS::u32 runGuestFrame();
     void onFrameReady(const melonDS::SoftwareFrame& frame);
+    void reportVulkanRenderer();
+    int requestedVulkanLevel = 0;
+    int activeVulkanLevel = 0;
     bool earlyReady = false;
     bool earlyPresented = false;
     bool earlyDisabled = false;

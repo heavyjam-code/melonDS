@@ -32,20 +32,35 @@ from its top-left corner. All samples are inside solid color areas.
 | Bottom | (0.125, 0.5), (0.34375, 0.5), (0.875, 0.5) | `#00FFFF`, `#FF00FF`, `#FFFF00` |
 | Both | (0.5, 0.125), (0.5, 0.5), (0.5, 0.875) | Released `#000000`, held `#FFFFFF` |
 
-## Host timing trace
+## Renderer regression ROMs
 
-Set the output path before launching melonDS, then close it normally to save
-the buffered measurements. Use an existing parent directory for the CSV.
+Build both scenes with Python 3, then direct-boot each in DS mode. The scenes
+advance automatically and repeat every 16 guest frames after startup.
 
 ```powershell
-$env:MELONDS_LATENCY_TRACE = "$env:TEMP/melonds-latency.csv"
-# Open the test ROM in melonDS, then close melonDS before running the analyzer.
-python tools/latency-trace.py "$env:MELONDS_LATENCY_TRACE"
+python tools/latency-test/build_scenes.py "$env:TEMP"
 ```
 
-The CSV records host timing for input, guest execution, native or OpenGL
-presentation, audio synchronization and frame limiting. Physical latency
-requires a synchronized input trigger and a camera or light sensor.
+- `melonds-validate-2d.nds` draws overlapping tiled backgrounds and two
+  cross sprites on engine A. It changes the main background from VRAM A to D
+  and changes master brightness at scanline 64. At line 128 it displays the
+  previous capture from the other LCDC bank. Captures alternate between B and
+  C, and writes to C begin at 64 KiB so they wrap within the bank. The physical
+  screens swap every eight guest frames. The other engine displays vertical
+  cyan, magenta and yellow bands with white corner marks.
+- `melonds-validate-3d.nds` shows a textured panel on the top left and
+  overlapping triangles and a rectangle on the top right. The green triangle
+  shifts every eight frames and occludes the farther red rectangle. A
+  translucent yellow triangle blends over both. The bottom-right inset
+  samples the left panel from an earlier 3D capture. Every frame, B and C
+  exchange roles as CPU-visible LCDC capture destination and 3D texture source.
+  The bottom screen displays the same vertical reference bands.
+
+For a quick pixel check of the 3D scene, sample source coordinates `(42, 40)`
+for a cyan texel on the left, `(177, 87)` for the blended triangles, and
+`(230, 99)` where the moving triangle changes the blend. Check `(169, 145)`
+and `(211, 164)` for color from the capture inset. For exact comparisons, use
+the software-rendered frame and capture hashes below over several full cycles.
 
 ## Software frame handoff
 
@@ -68,3 +83,22 @@ frame, or `0` otherwise. An active capture also records `frame.hash.vram_a`
 through `frame.hash.vram_d` over the four physical 128 KiB CPU VRAM banks at
 the swap. Hashes are collected only for software frames and add CPU work to
 the trace.
+
+## Compare regression traces
+
+Record a fresh boot of the same ROM and identical initial settings for both
+runs, changing only the renderer or scheduling option under test. Keep the
+`MELONDS_FRAME_HASHES=1` environment setting on for both runs. Compare after
+warmup using the trace checker.
+
+```powershell
+python tools/latency-test/compare_traces.py reference.csv experimental.csv --skip 8 --frames 32 --require-capture
+```
+
+Add `--require-early` when testing successful early presentation. The checker
+pairs guest-frame ordinals within each instance, checks both screen hashes and
+active capture banks, validates any early hashes and verifies that successful
+early queue presents complete between lines 192 and 215. It reports startup
+and repaint presents under frame 0 separately. Each guest frame may present
+once per window. Use `--reference-instance` and `--experimental-instance`
+when either trace contains more than one emulation instance.

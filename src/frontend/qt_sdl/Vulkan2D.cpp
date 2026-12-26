@@ -1,0 +1,686 @@
+/*
+    Copyright 2016-2026 melonDS team
+
+    This file is part of melonDS.
+
+    melonDS is free software: you can redistribute it and/or modify it under
+    the terms of the GNU General Public License as published by the Free
+    Software Foundation, either version 3 of the License, or (at your option)
+    any later version.
+
+    melonDS is distributed in the hope that it will be useful, but WITHOUT ANY
+    WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+    FOR A PARTICULAR PURPOSE. See the GNU General Public License for more details.
+
+    You should have received a copy of the GNU General Public License along
+    with melonDS. If not, see http://www.gnu.org/licenses/.
+*/
+
+#include "Vulkan2D.h"
+#include "Vulkan2DState.h"
+#include "Vulkan2D_comp.h"
+#include "VulkanDeviceView.h"
+
+#include "GPU_Soft.h"
+#include "LatencyTrace.h"
+#include "NDS.h"
+#include "Platform.h"
+
+#include <algorithm>
+#include <cassert>
+#include <cstring>
+#include <utility>
+
+namespace melonDS
+{
+namespace Vulkan2D
+{
+constexpr u32 Width = SoftwareFrame::Width;
+constexpr u32 Height = SoftwareFrame::Height;
+constexpr u32 PlaneBytes = Width * Height * sizeof(u32);
+constexpr u32 PageBytes = VRAMDirtyGranularity;
+constexpr u32 PoolBytes = 8 * 1024 * 1024;
+constexpr u32 InputBytes = VK2D_LINES * sizeof(Scanline2D) + PoolBytes;
+static_assert(PageBytes == VK2D_PAGE_BYTES);
+static_assert(VK2D_LINES == 2 * Height);
+
+#define VK2D_FUNCTIONS(X) \
+    X(CreateBuffer) X(DestroyBuffer) X(GetBufferMemoryRequirements) X(BindBufferMemory) \
+    X(CreateImage) X(DestroyImage) X(GetImageMemoryRequirements) X(BindImageMemory) \
+    X(CreateImageView) X(DestroyImageView) X(AllocateMemory) X(FreeMemory) \
+    X(MapMemory) X(UnmapMemory) X(FlushMappedMemoryRanges) X(InvalidateMappedMemoryRanges) \
+    X(CreateDescriptorSetLayout) X(DestroyDescriptorSetLayout) X(CreateDescriptorPool) \
+    X(DestroyDescriptorPool) X(AllocateDescriptorSets) X(UpdateDescriptorSets) \
+    X(CreateShaderModule) X(DestroyShaderModule) X(CreatePipelineLayout) X(DestroyPipelineLayout) \
+    X(CreateComputePipelines) X(DestroyPipeline) X(CreateCommandPool) X(DestroyCommandPool) \
+    X(AllocateCommandBuffers) X(ResetCommandPool) X(BeginCommandBuffer) X(EndCommandBuffer) \
+    X(CmdPipelineBarrier) X(CmdBindPipeline) X(CmdBindDescriptorSets) X(CmdDispatch) \
+    X(CmdCopyImageToBuffer) X(CreateFence) X(DestroyFence) X(ResetFences) X(WaitForFences) X(QueueSubmit)
+
+struct HostBuffer
+{
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    void* data = nullptr;
+    bool coherent = false;
+};
+
+// A single fence retires exactly this batch, including its image-to-host copy.
+// All resources are allocated at startup. Partial initialization is destructible.
+class Compositor
+{
+public:
+    explicit Compositor(const VulkanDeviceView& shared) : view(shared), device(shared.device) {}
+    ~Compositor();
+    Compositor(const Compositor&) = delete;
+    Compositor& operator=(const Compositor&) = delete;
+
+    bool Init();
+    bool Dispatch(u32 first, u32 rows);
+    Scanline2D* Lines() const { return static_cast<Scanline2D*>(input.data); }
+    u8* Pages() const { return reinterpret_cast<u8*>(Lines() + VK2D_LINES); }
+    const u32* Plane(u32 index) const { return static_cast<const u32*>(output.data) + index * Width * Height; }
+
+private:
+    bool Allocate(const VkMemoryRequirements& req, VkDeviceMemory& memory, HostBuffer* host);
+    bool CreateHostBuffer(HostBuffer& host, VkDeviceSize bytes, VkBufferUsageFlags usage);
+    bool CreateScreens();
+    bool CreatePipeline();
+
+    VulkanDeviceView view;
+    VkDevice device;
+    VkPhysicalDeviceMemoryProperties memoryProperties {};
+    HostBuffer input, output;
+    VkImage screens = VK_NULL_HANDLE;
+    VkDeviceMemory screenMemory = VK_NULL_HANDLE;
+    VkImageView screenView = VK_NULL_HANDLE;
+    VkDescriptorSetLayout setLayout = VK_NULL_HANDLE;
+    VkDescriptorPool descriptorPool = VK_NULL_HANDLE;
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    VkPipelineLayout pipelineLayout = VK_NULL_HANDLE;
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    VkCommandPool commandPool = VK_NULL_HANDLE;
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    VkFence fence = VK_NULL_HANDLE;
+    bool submitted = false;
+
+#define VK2D_DECLARE(name) PFN_vk##name name = nullptr;
+    VK2D_FUNCTIONS(VK2D_DECLARE)
+#undef VK2D_DECLARE
+};
+
+Compositor::~Compositor()
+{
+    if (submitted)
+        WaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX);
+    if (fence) DestroyFence(device, fence, nullptr);
+    if (commandPool) DestroyCommandPool(device, commandPool, nullptr);
+    if (pipeline) DestroyPipeline(device, pipeline, nullptr);
+    if (pipelineLayout) DestroyPipelineLayout(device, pipelineLayout, nullptr);
+    if (descriptorPool) DestroyDescriptorPool(device, descriptorPool, nullptr);
+    if (setLayout) DestroyDescriptorSetLayout(device, setLayout, nullptr);
+    if (screenView) DestroyImageView(device, screenView, nullptr);
+    if (screens) DestroyImage(device, screens, nullptr);
+    if (screenMemory) FreeMemory(device, screenMemory, nullptr);
+    for (HostBuffer* host : {&input, &output})
+    {
+        if (host->data) UnmapMemory(device, host->memory);
+        if (host->buffer) DestroyBuffer(device, host->buffer, nullptr);
+        if (host->memory) FreeMemory(device, host->memory, nullptr);
+    }
+}
+
+bool Compositor::Allocate(const VkMemoryRequirements& req, VkDeviceMemory& memory, HostBuffer* host)
+{
+    const VkMemoryPropertyFlags preferred = host ? VK_MEMORY_PROPERTY_HOST_CACHED_BIT
+                                                  : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    for (bool prefer : {true, false})
+    {
+        for (u32 i = 0; i < memoryProperties.memoryTypeCount; ++i)
+        {
+            if (!(req.memoryTypeBits & (1u << i)))
+                continue;
+            auto flags = memoryProperties.memoryTypes[i].propertyFlags;
+            if (host && !(flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
+                continue;
+            if (bool(flags & preferred) != prefer)
+                continue;
+
+            VkMemoryAllocateInfo info {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+            info.allocationSize = req.size;
+            info.memoryTypeIndex = i;
+            if (AllocateMemory(device, &info, nullptr, &memory) == VK_SUCCESS)
+            {
+                if (host)
+                    host->coherent = (flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool Compositor::CreateHostBuffer(HostBuffer& host, VkDeviceSize bytes, VkBufferUsageFlags usage)
+{
+    VkBufferCreateInfo info {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    info.size = bytes;
+    info.usage = usage;
+    if (CreateBuffer(device, &info, nullptr, &host.buffer) != VK_SUCCESS)
+        return false;
+    VkMemoryRequirements req {};
+    GetBufferMemoryRequirements(device, host.buffer, &req);
+    return Allocate(req, host.memory, &host) &&
+           BindBufferMemory(device, host.buffer, host.memory, 0) == VK_SUCCESS &&
+           MapMemory(device, host.memory, 0, VK_WHOLE_SIZE, 0, &host.data) == VK_SUCCESS;
+}
+
+bool Compositor::CreateScreens()
+{
+    VkImageCreateInfo info {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    info.imageType = VK_IMAGE_TYPE_2D;
+    info.format = VK_FORMAT_R32_UINT;
+    info.extent = {Width, Height, 1};
+    info.mipLevels = 1;
+    info.arrayLayers = 2;
+    info.samples = VK_SAMPLE_COUNT_1_BIT;
+    info.tiling = VK_IMAGE_TILING_OPTIMAL;
+    info.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    if (CreateImage(device, &info, nullptr, &screens) != VK_SUCCESS)
+        return false;
+    VkMemoryRequirements req {};
+    GetImageMemoryRequirements(device, screens, &req);
+    if (!Allocate(req, screenMemory, nullptr) ||
+        BindImageMemory(device, screens, screenMemory, 0) != VK_SUCCESS)
+        return false;
+
+    VkImageViewCreateInfo imageView {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    imageView.image = screens;
+    imageView.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+    imageView.format = info.format;
+    imageView.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 2};
+    return CreateImageView(device, &imageView, nullptr, &screenView) == VK_SUCCESS;
+}
+
+bool Compositor::CreatePipeline()
+{
+    VkDescriptorSetLayoutBinding bindings[] = {
+        {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+    };
+    VkDescriptorSetLayoutCreateInfo layout {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    layout.bindingCount = 2;
+    layout.pBindings = bindings;
+    if (CreateDescriptorSetLayout(device, &layout, nullptr, &setLayout) != VK_SUCCESS)
+        return false;
+
+    VkDescriptorPoolSize types[] = {
+        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1},
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1},
+    };
+    VkDescriptorPoolCreateInfo pool {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    pool.maxSets = 1;
+    pool.poolSizeCount = 2;
+    pool.pPoolSizes = types;
+    if (CreateDescriptorPool(device, &pool, nullptr, &descriptorPool) != VK_SUCCESS)
+        return false;
+
+    VkDescriptorSetAllocateInfo alloc {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    alloc.descriptorPool = descriptorPool;
+    alloc.descriptorSetCount = 1;
+    alloc.pSetLayouts = &setLayout;
+    if (AllocateDescriptorSets(device, &alloc, &set) != VK_SUCCESS)
+        return false;
+
+    VkDescriptorBufferInfo data {input.buffer, 0, InputBytes};
+    VkDescriptorImageInfo image {VK_NULL_HANDLE, screenView, VK_IMAGE_LAYOUT_GENERAL};
+    VkWriteDescriptorSet writes[2] {};
+    for (u32 i = 0; i < 2; ++i)
+    {
+        writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[i].dstSet = set;
+        writes[i].dstBinding = i;
+        writes[i].descriptorCount = 1;
+        writes[i].descriptorType = bindings[i].descriptorType;
+    }
+    writes[0].pBufferInfo = &data;
+    writes[1].pImageInfo = &image;
+    UpdateDescriptorSets(device, 2, writes, 0, nullptr);
+
+    VkPipelineLayoutCreateInfo pipelineInfo {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    pipelineInfo.setLayoutCount = 1;
+    pipelineInfo.pSetLayouts = &setLayout;
+    if (CreatePipelineLayout(device, &pipelineInfo, nullptr, &pipelineLayout) != VK_SUCCESS)
+        return false;
+    VkShaderModuleCreateInfo shader {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    shader.codeSize = sizeof(kVulkan2DComp);
+    shader.pCode = kVulkan2DComp;
+    VkShaderModule module = VK_NULL_HANDLE;
+    if (CreateShaderModule(device, &shader, nullptr, &module) != VK_SUCCESS)
+        return false;
+    VkComputePipelineCreateInfo compute {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+    compute.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    compute.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    compute.stage.module = module;
+    compute.stage.pName = "main";
+    compute.layout = pipelineLayout;
+    auto result = CreateComputePipelines(device, view.pipelineCache, 1, &compute, nullptr, &pipeline);
+    DestroyShaderModule(device, module, nullptr);
+    return result == VK_SUCCESS;
+}
+
+bool Compositor::Init()
+{
+#define VK2D_LOAD(name) \
+    name = reinterpret_cast<PFN_vk##name>(view.getDeviceProcAddr(device, "vk" #name)); \
+    if (!name) return false;
+    VK2D_FUNCTIONS(VK2D_LOAD)
+#undef VK2D_LOAD
+#undef VK2D_FUNCTIONS
+
+    auto getMemory = reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(
+        view.getInstanceProcAddr(view.instance, "vkGetPhysicalDeviceMemoryProperties"));
+    auto getProperties = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(
+        view.getInstanceProcAddr(view.instance, "vkGetPhysicalDeviceProperties"));
+    auto getFormat = reinterpret_cast<PFN_vkGetPhysicalDeviceFormatProperties>(
+        view.getInstanceProcAddr(view.instance, "vkGetPhysicalDeviceFormatProperties"));
+    if (!getMemory || !getProperties || !getFormat)
+        return false;
+    VkPhysicalDeviceProperties properties {};
+    VkFormatProperties format {};
+    getMemory(view.physicalDevice, &memoryProperties);
+    getProperties(view.physicalDevice, &properties);
+    getFormat(view.physicalDevice, VK_FORMAT_R32_UINT, &format);
+    constexpr VkFormatFeatureFlags required = VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT;
+    if ((format.optimalTilingFeatures & required) != required ||
+        properties.limits.maxStorageBufferRange < InputBytes)
+        return false;
+
+    if (!CreateHostBuffer(input, InputBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) ||
+        !CreateHostBuffer(output, 2 * PlaneBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT) ||
+        !CreateScreens() || !CreatePipeline())
+        return false;
+
+    VkCommandPoolCreateInfo pool {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+    pool.queueFamilyIndex = view.queueFamily;
+    if (CreateCommandPool(device, &pool, nullptr, &commandPool) != VK_SUCCESS)
+        return false;
+    VkCommandBufferAllocateInfo alloc {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    alloc.commandPool = commandPool;
+    alloc.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    alloc.commandBufferCount = 1;
+    VkFenceCreateInfo fenceInfo {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    return AllocateCommandBuffers(device, &alloc, &cmd) == VK_SUCCESS &&
+           CreateFence(device, &fenceInfo, nullptr, &fence) == VK_SUCCESS;
+}
+
+bool Compositor::Dispatch(u32 first, u32 rows)
+{
+    assert(rows > 0 && first + rows <= Height);
+    VkMappedMemoryRange range {VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+    range.memory = input.memory;
+    range.size = VK_WHOLE_SIZE;
+    if (!input.coherent && FlushMappedMemoryRanges(device, 1, &range) != VK_SUCCESS)
+        return false;
+
+    VkCommandBufferBeginInfo begin {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (ResetCommandPool(device, commandPool, 0) != VK_SUCCESS ||
+        BeginCommandBuffer(cmd, &begin) != VK_SUCCESS)
+        return false;
+
+    VkImageMemoryBarrier barrier {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.image = screens;
+    barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 2};
+    barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    barrier.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                       0, 0, nullptr, 0, nullptr, 1, &barrier);
+    CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+    CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout, 0, 1, &set, 0, nullptr);
+    CmdDispatch(cmd, Width / 64, rows * 2, 1);
+
+    barrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+    barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                       0, 0, nullptr, 0, nullptr, 1, &barrier);
+    VkBufferImageCopy copy {};
+    copy.bufferOffset = first * Width * sizeof(u32);
+    copy.bufferImageHeight = Height;
+    copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 2};
+    copy.imageOffset.y = static_cast<int32_t>(first);
+    copy.imageExtent = {Width, rows, 1};
+    CmdCopyImageToBuffer(cmd, screens, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, output.buffer, 1, &copy);
+    VkMemoryBarrier host {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                       0, 1, &host, 0, nullptr, 0, nullptr);
+    if (EndCommandBuffer(cmd) != VK_SUCCESS || ResetFences(device, 1, &fence) != VK_SUCCESS)
+        return false;
+
+    VkSubmitInfo submit {VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    submit.commandBufferCount = 1;
+    submit.pCommandBuffers = &cmd;
+    LatencyTrace::Mark("vk.2d.submit", rows);
+    if (QueueSubmit(view.queue, 1, &submit, fence) != VK_SUCCESS)
+        return false;
+    submitted = true;
+    if (WaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS)
+        return false;
+    submitted = false;
+    range.memory = output.memory;
+    if (!output.coherent && InvalidateMappedMemoryRanges(device, 1, &range) != VK_SUCCESS)
+        return false;
+    LatencyTrace::Mark("vk.2d.complete", rows);
+    return true;
+}
+
+// A modified page receives a fresh location. Already recorded lines retain
+// their earlier mapping even across a VRAM remap or a second write in HBlank.
+// A full batch takes one copy of each initial page plus the changed pages.
+struct PageTable
+{
+    u32 words[VK2D_PAGE_COUNT] {};
+    bool initialized = false;
+
+    template<u32 Size>
+    void Update(const u8* src, u32 base, NonStupidBitField<Size>& changes, u8* pool, u32& used)
+    {
+        assert(base + Size <= VK2D_PAGE_COUNT);
+        if (!initialized)
+        {
+            for (u32 i = 0; i < Size; ++i)
+                words[base + i] = (used + i * PageBytes) / sizeof(u32);
+            std::memcpy(pool + used, src, Size * PageBytes);
+            used += Size * PageBytes;
+            return;
+        }
+        for (auto it = changes.Begin(); it != changes.End(); ++it)
+        {
+            words[base + *it] = used / sizeof(u32);
+            std::memcpy(pool + used, src + *it * PageBytes, PageBytes);
+            used += PageBytes;
+        }
+    }
+};
+
+class VulkanRenderer final : public SoftRenderer
+{
+public:
+    VulkanRenderer(NDS& nds, const VulkanDeviceView& view) : SoftRenderer(nds), compositor(view) {}
+    bool Initialize();
+    void Reset() override;
+    void Stop() override;
+    void PreSavestate() override;
+    void DrawScanline(u32 line) override;
+    void VBlank() override { Flush(); }
+    void SwapBuffers() override;
+    int Level() const { return active ? 1 : 0; }
+
+private:
+    bool GetDrawingSoftwareFrame(SoftwareFrame& frame) const noexcept override
+    {
+        return !failedFrame && SoftRenderer::GetDrawingSoftwareFrame(frame);
+    }
+    void ResetBatch();
+    void Flush();
+    void UpdateVRAM(u32 engine);
+    void Record(Scanline2D& dst, melonDS::GPU2D& regs, u32 row, bool capture2D);
+
+    Compositor compositor;
+    SoftRenderer2D* engines[2] {};
+    PageTable tables[2];
+    u32 first = 0, rows = 0, used = 0;
+    bool active = true;
+    bool failedFrame = false;
+};
+
+bool VulkanRenderer::Initialize()
+{
+    engines[0] = dynamic_cast<SoftRenderer2D*>(Rend2D_A.get());
+    engines[1] = dynamic_cast<SoftRenderer2D*>(Rend2D_B.get());
+    return engines[0] && engines[1] && compositor.Init();
+}
+
+void VulkanRenderer::ResetBatch()
+{
+    rows = 0;
+    used = 0;
+    tables[0].initialized = false;
+    tables[1].initialized = false;
+}
+
+void VulkanRenderer::Reset()
+{
+    ResetBatch();
+    failedFrame = false;
+    SoftRenderer::Reset();
+}
+
+void VulkanRenderer::Stop()
+{
+    ResetBatch();
+    failedFrame = false;
+    SoftRenderer::Stop();
+}
+
+void VulkanRenderer::PreSavestate()
+{
+    Flush();
+    SoftRenderer::PreSavestate();
+}
+
+void VulkanRenderer::SwapBuffers()
+{
+    // A guest can jump over VBlank by changing VCOUNT. Complete any remaining
+    // visible rows before the core's single internal swap in that case.
+    Flush();
+    if (!failedFrame)
+        SoftRenderer::SwapBuffers();
+    failedFrame = false;
+}
+
+void VulkanRenderer::Flush()
+{
+    if (!rows)
+        return;
+
+    if (compositor.Dispatch(first, rows))
+    {
+        for (u32 screen = 0; screen < 2; ++screen)
+            std::memcpy(DrawingPlane(screen) + first * Width, compositor.Plane(screen) + first * Width,
+                        rows * SoftwareFrame::StrideBytes);
+    }
+    else
+    {
+        // No historical register/VRAM state is replayed from the live GPU.
+        // Retain the last complete pair, then draw future frames in software.
+        failedFrame = true;
+        active = false;
+        LatencyTrace::Mark("vk.2d.fallback");
+        Platform::Log(Platform::Warn, "Vulkan 2D submission failed, using software rendering.\n");
+    }
+    ResetBatch();
+}
+
+void VulkanRenderer::UpdateVRAM(u32 engine)
+{
+    auto& table = tables[engine];
+    u8* pool = compositor.Pages();
+    if (engine == 0)
+    {
+        auto bg = GPU.VRAMDirty_ABG.DeriveState(GPU.VRAMMap_ABG, GPU);
+        auto bgPal = GPU.VRAMDirty_ABGExtPal.DeriveState(GPU.VRAMMap_ABGExtPal, GPU);
+        auto objPal = GPU.VRAMDirty_AOBJExtPal.DeriveState(&GPU.VRAMMap_AOBJExtPal, GPU);
+        GPU.MakeVRAMFlat_ABGCoherent(bg);
+        GPU.MakeVRAMFlat_ABGExtPalCoherent(bgPal);
+        GPU.MakeVRAMFlat_AOBJExtPalCoherent(objPal);
+        table.Update(GPU.VRAMFlat_ABG, 0, bg, pool, used);
+        table.Update(GPU.VRAMFlat_ABGExtPal, VK2D_BG_PALETTE_PAGE, bgPal, pool, used);
+        table.Update(GPU.VRAMFlat_AOBJExtPal, VK2D_OBJ_PALETTE_PAGE, objPal, pool, used);
+    }
+    else
+    {
+        auto bg = GPU.VRAMDirty_BBG.DeriveState(GPU.VRAMMap_BBG, GPU);
+        auto bgPal = GPU.VRAMDirty_BBGExtPal.DeriveState(GPU.VRAMMap_BBGExtPal, GPU);
+        auto objPal = GPU.VRAMDirty_BOBJExtPal.DeriveState(&GPU.VRAMMap_BOBJExtPal, GPU);
+        GPU.MakeVRAMFlat_BBGCoherent(bg);
+        GPU.MakeVRAMFlat_BBGExtPalCoherent(bgPal);
+        GPU.MakeVRAMFlat_BOBJExtPalCoherent(objPal);
+        table.Update(GPU.VRAMFlat_BBG, 0, bg, pool, used);
+        table.Update(GPU.VRAMFlat_BBGExtPal, VK2D_BG_PALETTE_PAGE, bgPal, pool, used);
+        table.Update(GPU.VRAMFlat_BOBJExtPal, VK2D_OBJ_PALETTE_PAGE, objPal, pool, used);
+    }
+    table.initialized = true;
+}
+
+void VulkanRenderer::Record(Scanline2D& dst, melonDS::GPU2D& regs, u32 row, bool capture2D)
+{
+    const u32 engine = regs.Num;
+    dst.row = row;
+    dst.vcount = GPU.VCount;
+    dst.screen = engine ^ (GPU.ScreenSwap ? 0u : 1u);
+    dst.display = regs.DispCnt;
+    dst.enabled = (regs.Enabled ? 1u : 0u) | (GPU.ScreensEnabled ? 2u : 0u);
+    dst.forcedBlank = regs.ForcedBlank;
+    dst.layers = regs.LayerEnable;
+    dst.brightness = engine ? GPU.MasterBrightnessB : GPU.MasterBrightnessA;
+    dst.blend = regs.BlendCnt;
+    dst.eva = regs.EVA;
+    dst.evb = regs.EVB;
+    dst.evy = regs.EVY;
+    dst.bgMosaicX = regs.BGMosaicSize[0];
+    dst.bgMosaicLine = regs.BGMosaicLine;
+
+    if (engine == 0)
+    {
+        const u32 mode = (regs.DispCnt >> 16) & 3;
+        if (mode == 2)
+        {
+            const u32 bank = (regs.DispCnt >> 18) & 3;
+            if (GPU.VRAMMap_LCDC & (1u << bank))
+                std::memcpy(dst.source, GPU.VRAM[bank] + GPU.VCount * Width * sizeof(u16), Width * sizeof(u16));
+            else
+                std::memset(dst.source, 0, Width * sizeof(u16));
+        }
+        else if (mode == 3)
+            std::memcpy(dst.source, GPU.DispFIFOBuffer, Width * sizeof(u16));
+        else if (regs.DispCnt & 8)
+            std::memcpy(dst.source, Output3D, Width * sizeof(u32));
+    }
+
+    SoftRenderer2D& sprites = *engines[engine];
+    if (!regs.Enabled || regs.ForcedBlank)
+    {
+        if (capture2D)
+            sprites.DrawScanline(GPU.VCount);
+        return;
+    }
+
+    UpdateVRAM(engine);
+    std::memcpy(dst.pages, tables[engine].words, sizeof(dst.pages));
+    std::memcpy(dst.palette, GPU.Palette + engine * 1024, sizeof(dst.palette));
+    for (u32 i = 0; i < 4; ++i)
+    {
+        dst.bgCnt[i] = regs.BGCnt[i];
+        dst.bgX[i] = regs.BGXPos[i];
+        dst.bgY[i] = regs.BGYPos[i];
+    }
+    for (u32 i = 0; i < 2; ++i)
+    {
+        dst.refX[i] = regs.BGXRefInternal[i];
+        dst.refY[i] = regs.BGYRefInternal[i];
+        dst.rotA[i] = regs.BGRotA[i];
+        dst.rotC[i] = regs.BGRotC[i];
+    }
+    std::memcpy(&dst.winMasks, regs.WinCnt, sizeof(dst.winMasks));
+    for (u32 i = 0; i < 2; ++i)
+    {
+        const u8* coords = i ? regs.Win1Coords : regs.Win0Coords;
+        u8& latch = i ? regs.Win1Active : regs.Win0Active;
+        dst.windows[i] = coords[0] | (coords[1] << 8) | (latch << 16);
+        // GPU2D::CalculateWindowMask leaves the horizontal comparator in
+        // its final state. Capture's CPU compositor advances it itself.
+        if (!capture2D && (regs.DispCnt & (0x2000u << i)))
+            latch = (latch & ~2u) | (coords[0] > coords[1] ? 2u : 0u);
+    }
+
+    // The one-scanline-ahead evaluator handles affine, double-size, bitmap,
+    // indexed and OBJ-window sprites. X mosaic latches the winning indexed
+    // pixel before the current line supplies its palette and window masks.
+    if (capture2D)
+        sprites.DrawScanline(GPU.VCount);
+    else
+        sprites.ApplySpriteMosaicX();
+    std::memcpy(dst.obj, sprites.SpritePixels(), sizeof(dst.obj));
+    if (regs.DispCnt & 0x8000)
+    {
+        const auto* window = sprites.SpriteWindow();
+        for (u32 x = 0; x < Width; ++x)
+            dst.obj[x] |= static_cast<u32>(window[x]) << 21;
+    }
+}
+
+void VulkanRenderer::DrawScanline(u32 row)
+{
+    // Reserve enough room for both engines even if a remap invalidated all
+    // pages. A discontinuity starts a new contiguous image-copy range too.
+    constexpr u32 MaxRowBytes = 2 * VK2D_PAGE_COUNT * PageBytes;
+    if (rows && (row != first + rows || used + MaxRowBytes > PoolBytes))
+        Flush();
+    if (!active || GPU.VCount >= Height)
+    {
+        SoftRenderer::DrawScanline(row);
+        return;
+    }
+
+    Output3D = Rend3D->GetLine(GPU.VCount);
+
+    const u32 capture = GPU.CaptureCnt;
+    const u32 size = (capture >> 20) & 3;
+    const bool writeCapture = GPU.CaptureEnable && GPU.VCount < (size ? size * 64 : 128) &&
+        (GPU.VRAMMap_LCDC & (1u << ((capture >> 16) & 3)));
+    const bool capture2D = writeCapture && ((capture >> 29) & 3) != 1 && !(capture & (1u << 24));
+
+    if (!rows)
+        first = row;
+    auto* lines = compositor.Lines() + 2 * rows;
+    Record(lines[0], GPU.GPU2D_A, row, capture2D);
+    Record(lines[1], GPU.GPU2D_B, row, false);
+    ++rows;
+
+    // All display sources, including an aliased LCDC bank, were sampled
+    // before this store. The CPU, DMA, texture cache and savestates see
+    // native 16-bit capture data in physical VRAM immediately on this line.
+    if (writeCapture)
+    {
+        LatencyTrace::Mark("vk.2d.capture", GPU.VCount);
+        DoCapture(GPU.VCount);
+    }
+}
+
+} // namespace Vulkan2D
+
+std::unique_ptr<Renderer> CreateVulkanRenderer(
+    NDS& nds, const std::shared_ptr<VulkanPresenter::Device>& device, bool /*compute3D*/)
+{
+    VulkanDeviceView view {};
+    if (!GetVulkanDeviceView(device, view))
+        return nullptr;
+    auto renderer = std::make_unique<Vulkan2D::VulkanRenderer>(nds, view);
+    if (!renderer->Initialize())
+        return nullptr;
+    return renderer;
+}
+
+int VulkanRendererLevel(const Renderer& renderer) noexcept
+{
+    const auto* vulkan = dynamic_cast<const Vulkan2D::VulkanRenderer*>(&renderer);
+    return vulkan ? vulkan->Level() : 0;
+}
+}

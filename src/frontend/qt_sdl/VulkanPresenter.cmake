@@ -68,3 +68,7 @@ target_compile_definitions(melonDS PRIVATE VULKAN_ENABLED)
 if (NOT VULKAN_HEADERS_INCLUDE_DIR IN_LIST CMAKE_CXX_IMPLICIT_INCLUDE_DIRECTORIES)
     target_include_directories(melonDS SYSTEM PRIVATE "${VULKAN_HEADERS_INCLUDE_DIR}")
 endif()
+
+# Renderers which share the presenter's device through VulkanDeviceView.h. They can use the
+# variables set above.
+include("${CMAKE_CURRENT_LIST_DIR}/Vulkan2D.cmake")

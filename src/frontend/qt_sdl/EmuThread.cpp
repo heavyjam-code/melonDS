@@ -61,6 +61,7 @@
 #include <qt_windows.h>
 #include <chrono>
 #include "FramePacer.h"
+#include "Vulkan2D.h"
 #endif
 
 using namespace melonDS;
@@ -135,6 +136,8 @@ void EmuThread::updateVideoSettings()
     {
         next.early = cfg.GetBool("Screen.VulkanEarlyPresent");
         next.pacing = cfg.GetBool("Screen.VulkanFramePacing");
+        if (cfg.GetBool("Screen.Vulkan2D"))
+            next.vulkanLevel = 1;
     }
 #endif
     QMutexLocker lock(&videoConfigMutex);
@@ -589,6 +592,7 @@ void EmuThread::prepareVideoFrame()
 u32 EmuThread::runGuestFrame()
 {
     auto& nds = *emuInstance->nds;
+    QMutexLocker deviceLock(requestedVulkanLevel ? &emuInstance->vulkanRenderMutex : nullptr);
     earlyPresented = false;
     u32 lines;
     if (video.early && earlyReady && !earlyDisabled)
@@ -608,6 +612,9 @@ u32 EmuThread::runGuestFrame()
     }
     else
         lines = nds.RunFrame();
+
+    if (activeVulkanLevel && VulkanRendererLevel(nds.GetRenderer()) != activeVulkanLevel)
+        reportVulkanRenderer();
     return lines;
 }
 
@@ -632,6 +639,21 @@ void EmuThread::onFrameReady(const SoftwareFrame& frame)
     }
 }
 
+void EmuThread::reportVulkanRenderer()
+{
+    activeVulkanLevel = VulkanRendererLevel(emuInstance->nds->GetRenderer());
+    if (activeVulkanLevel != requestedVulkanLevel)
+    {
+        LatencyTrace::Mark("video.renderer.vulkan_fallback", activeVulkanLevel);
+        Platform::Log(Platform::LogLevel::Warn, "Vulkan renderer fallback: requested level %d, active level %d\n",
+                      requestedVulkanLevel, activeVulkanLevel);
+    }
+    switch (activeVulkanLevel)
+    {
+    case 1: LatencyTrace::Mark("video.renderer.vulkan_2d"); break;
+    default: LatencyTrace::Mark("video.renderer.software"); break;
+    }
+}
 #endif
 
 void EmuThread::sendMessage(Message msg, std::optional<MessageType> first)
@@ -675,6 +697,12 @@ void EmuThread::handleMessages()
     {
         Message msg = msgQueue.dequeue();
         lock.unlock();
+#ifdef VULKAN_ENABLED
+        // Boot, reset, shutdown and savestates may also touch a GPU renderer.
+        // Never hold this lock across an acknowledgement or a borrowed GL context.
+        QMutexLocker deviceLock(requestedVulkanLevel && msg.type != msg_DeInitGL
+                                ? &emuInstance->vulkanRenderMutex : nullptr);
+#endif
         switch (msg.type)
         {
         case msg_Exit:
@@ -862,6 +890,9 @@ void EmuThread::handleMessages()
             break;
         }
 
+#ifdef VULKAN_ENABLED
+        if (deviceLock.mutex()) deviceLock.unlock();
+#endif
         if (msg.complete) msg.complete->release();
         if (msg.type == msg_BorrowGL) glReturned.acquire();
         lock.relock();
@@ -1035,33 +1066,58 @@ void EmuThread::enableCheats(bool enable)
 void EmuThread::updateRenderer()
 {
     auto nds = emuInstance->nds;
-    if (videoRenderer != lastVideoRenderer)
+
+    bool rebuild = videoRenderer != lastVideoRenderer;
+#ifdef VULKAN_ENABLED
+    const int level = useOpenGL ? 0 : video.vulkanLevel;
+    QMutexLocker deviceLock(level || requestedVulkanLevel ? &emuInstance->vulkanRenderMutex : nullptr);
+    rebuild |= requestedVulkanLevel != level;
+    requestedVulkanLevel = level;
+#endif
+    if (rebuild)
     {
         switch (videoRenderer)
         {
-        case renderer3D_Software:
-            nds->SetRenderer(std::make_unique<SoftRenderer>(*nds));
-            break;
-#ifdef OGLRENDERER_ENABLED
-        case renderer3D_OpenGL:
-            nds->SetRenderer(std::make_unique<GLRenderer>(*nds, false));
-            break;
-        case renderer3D_OpenGLCompute:
-            nds->SetRenderer(std::make_unique<GLRenderer>(*nds, true));
-            break;
+            case renderer3D_Software:
+            {
+                std::unique_ptr<Renderer> renderer;
+#ifdef VULKAN_ENABLED
+                if (level)
+                {
+                    if (auto device = emuInstance->vulkanDevice.lock())
+                        renderer = CreateVulkanRenderer(*nds, device, false);
+                }
 #endif
-        default: __builtin_unreachable();
+                if (!renderer)
+                    renderer = std::make_unique<SoftRenderer>(*nds);
+                nds->SetRenderer(std::move(renderer));
+                break;
+            }
+            case renderer3D_OpenGL:
+                nds->SetRenderer(std::make_unique<GLRenderer>(*nds, false));
+                break;
+            case renderer3D_OpenGLCompute:
+                nds->SetRenderer(std::make_unique<GLRenderer>(*nds, true));
+                break;
+            default: __builtin_unreachable();
         }
     }
     lastVideoRenderer = videoRenderer;
+
     nds->GetRenderer().SetRenderSettings(video.settings);
+#ifdef VULKAN_ENABLED
+    if (level)
+    {
+        if (rebuild) reportVulkanRenderer();
+        return;
+    }
+    activeVulkanLevel = 0;
+#endif
     switch (videoRenderer)
     {
     case renderer3D_Software:      LatencyTrace::Mark("video.renderer.software"); break;
-#ifdef OGLRENDERER_ENABLED
     case renderer3D_OpenGL:        LatencyTrace::Mark("video.renderer.opengl"); break;
     case renderer3D_OpenGLCompute: LatencyTrace::Mark("video.renderer.opengl_compute"); break;
-#endif
     }
 }
 
