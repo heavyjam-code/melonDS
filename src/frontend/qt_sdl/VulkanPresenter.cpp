@@ -449,8 +449,9 @@ struct VulkanPresenter::Device
     PipelineCacheHeader pipelineCacheHeader;
     std::string pipelineCachePath;
 
-    // Display the windows one after the other instead of all at once, for comparisons.
-    bool serialPresents = false;
+    // Display the windows one after the other instead of all at once. A combined present for
+    // two windows was measured to return about 4 ms later than one for just the primary one.
+    bool serialPresents = true;
 
     // Only used during presentBatch(), these are here to avoid allocating every frame.
     std::vector<BatchItem*> submitted, deferred;
@@ -810,7 +811,9 @@ bool VulkanPresenter::Device::createDevice(VkSurfaceKHR surface)
     logLatencyExtensions(available, extensions);
 
     const char* serial = getenv("MELONDS_VULKAN_SERIAL_PRESENT");
-    serialPresents = serial && serial[0] && strcmp(serial, "0");
+    serialPresents = !serial || strcmp(serial, "0");
+    Log(LogLevel::Info, "Vulkan: multi-window present: %s\n",
+        serialPresents ? "serial, primary first" : "batch (MELONDS_VULKAN_SERIAL_PRESENT=0)");
 
     createPipelineCache(properties.properties);
 
@@ -2708,8 +2711,8 @@ void VulkanPresenter::presentBatch(BatchItem* items, size_t count)
             device->deferred.clear();
         }
 
-        // From the first submitted frame on, nothing may delay displaying it. Windows of
-        // another device can't be combined at all.
+        // When combining presents, nothing may delay displaying a frame once it's submitted.
+        // Windows of another device can't be combined at all, so they always come last.
         Impl::Status status = Impl::Status::Deferred;
         if (impl.device == device)
             status = impl.submitFrame(item, !device->submitted.empty());

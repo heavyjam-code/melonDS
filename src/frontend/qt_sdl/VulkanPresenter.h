@@ -130,18 +130,22 @@ public:
     // Pixel data is copied before this returns.
     Result present(uint32_t width, uint32_t height, const Layer* layers, size_t count);
 
-    // Like calling present() for each of the items, but displays them with a single present
-    // operation where possible. They should all use the same device, and each presenter can
-    // only be in here once. All of the pointers have to stay valid until this returns.
+    // Like calling present() for each of the items in order. They should all use the same
+    // device, and each presenter can only be in here once. All of the pointers have to stay
+    // valid until this returns.
     //
-    // The first item has priority, so it should be the primary window. It never waits for
-    // another window which isn't immediately ready. Those are handled after it was displayed.
+    // The first item has priority, so it should be the primary window. Its frame is queued for
+    // display before anything is done for the other ones.
+    //
+    // If the environment variable MELONDS_VULKAN_SERIAL_PRESENT is 0 when the device is created,
+    // all windows which are immediately ready are displayed with a single present operation
+    // instead. The other ones are handled after that.
     static void presentBatch(BatchItem* items, size_t count);
 
     // Identifies this window in the latency trace, 0 by default. This is the value of its
     // vk_acquire, vk_submit and vk_present events, and part of the name of its vk_gpu_ns event.
-    // Presents of several windows are recorded once as vk_present_batch instead, with the
-    // number of windows as the value.
+    // A single present operation for several windows is recorded once as vk_present_batch
+    // instead, with the number of windows as the value.
     //
     // It's also the value of vk_gpu_source, for frames which were submitted with a copy from
     // Layer::source, and vk_gpu_source_done, once the GPU has finished such a frame. The latter

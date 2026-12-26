@@ -102,3 +102,60 @@ early queue presents complete between lines 192 and 215. It reports startup
 and repaint presents under frame 0 separately. Each guest frame may present
 once per window. Use `--reference-instance` and `--experimental-instance`
 when either trace contains more than one emulation instance.
+
+## Matched host benchmarks
+
+Use `benchmark.py` for timing traces. Disable validation and frame hashing
+for these runs. Keep the actual resolution, display mode, input workload, audio
+settings, shader-cache state, and target rate matched within each pair. For an
+initial comparison, skip 60 guest frames and measure the next 240. Reverse or
+interleave the run order for repetitions. Use the 3D fixture in both runs when
+comparing software with full Vulkan. Keep Accurate (59.8261 Hz) and Clean
+(60 Hz) as separate comparisons unless the rate itself is the setting under test.
+
+Save the trace paths and run settings in a JSON manifest. The `change` key names
+the one setting allowed to differ. The script derives the `windows` setting
+from the length of the window ID list. Put the primary window ID first. Set
+`audio_counters` when the callback was active, so a run with no recorded
+underruns can be distinguished from unavailable audio data.
+
+```json
+{
+  "runs": {
+    "normal": {
+      "trace": "normal/trace.csv",
+      "windows": [0],
+      "present_mode": "IMMEDIATE, 512x768",
+      "order": 1,
+      "audio_counters": true,
+      "settings": {"target_hz": 59.8261, "renderer": "software", "early": false, "cache": "warm"}
+    },
+    "early": {
+      "trace": "early/trace.csv",
+      "windows": [0],
+      "present_mode": "IMMEDIATE, 512x768",
+      "order": 2,
+      "audio_counters": true,
+      "settings": {"target_hz": 59.8261, "renderer": "software", "early": true, "cache": "warm"}
+    }
+  },
+  "pairs": [
+    {"baseline": "normal", "experimental": "early", "change": "early", "skip": 60, "frames": 240}
+  ]
+}
+```
+
+```powershell
+python tools/latency-test/benchmark.py manifest.json > matched-report.md
+```
+
+The report separates startup from the measured guest-frame range and shows
+median, p95, sample counts and unpaired spans. The primary and last-window
+return times refer to `vkQueuePresentKHR` on the host. The GPU timings cover
+the presenter's command buffer. A shared Vulkan call contributes one CPU
+sample and one return timestamp for all windows it presented. The last-window
+metric includes only frames that presented all requested windows. Omitted,
+failed, skipped and repeated presentations remain visible in the coverage
+counts. Audio underruns are attributed to the measured interval by timestamp
+because the callback events are recorded under frame 0. Display scanout and
+callback cadence require separate measurements.
