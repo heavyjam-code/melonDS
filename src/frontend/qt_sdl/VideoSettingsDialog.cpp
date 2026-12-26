@@ -45,6 +45,7 @@ void VideoSettingsDialog::updateControls()
     updateVSyncControls(backend == ScreenDisplayBackend::OpenGL);
     bool vulkanDisplay = softwareRenderer && backend == ScreenDisplayBackend::Vulkan;
     ui->grpVulkanOptions->setEnabled(vulkanDisplay);
+    ui->cbVulkan3D->setEnabled(vulkanDisplay && ui->cbVulkan2D->isChecked());
     ui->cbSoftwareThreaded->setEnabled(softwareRenderer);
     ui->cbxGLResolution->setEnabled(!softwareRenderer);
     ui->cbBetterPolygons->setEnabled(renderer == renderer3D_OpenGL);
@@ -111,6 +112,7 @@ VideoSettingsDialog::VideoSettingsDialog(QWidget* parent) : QDialog(parent), ui(
     bindVulkanOption(ui->cbVulkanEarlyPresent, "Screen.VulkanEarlyPresent", oldVulkanEarlyPresent);
     bindVulkanOption(ui->cbVulkanFramePacing, "Screen.VulkanFramePacing", oldVulkanFramePacing);
     bindVulkanOption(ui->cbVulkan2D, "Screen.Vulkan2D", oldVulkan2D);
+    bindVulkanOption(ui->cbVulkan3D, "Screen.Vulkan3D", oldVulkan3D);
 
     ui->cbVSync->setChecked(oldVSync != 0);
     ui->sbVSyncInterval->setValue(oldVSyncInterval);
@@ -155,6 +157,7 @@ void VideoSettingsDialog::on_VideoSettingsDialog_rejected()
     cfg.SetBool("Screen.VulkanEarlyPresent", oldVulkanEarlyPresent);
     cfg.SetBool("Screen.VulkanFramePacing", oldVulkanFramePacing);
     cfg.SetBool("Screen.Vulkan2D", oldVulkan2D);
+    cfg.SetBool("Screen.Vulkan3D", oldVulkan3D);
     cfg.SetBool("Screen.VSync", oldVSync);
     cfg.SetInt("Screen.VSyncInterval", oldVSyncInterval);
     cfg.SetBool("3D.Soft.Threaded", oldSoftThreaded);

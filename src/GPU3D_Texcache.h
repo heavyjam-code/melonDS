@@ -48,9 +48,10 @@ public:
         : GPU(gpu), TexLoader(texloader) // probably better if this would be a move constructor???
     {}
 
-    u64 MaskedHash(u8* vram, u32 vramSize, u32 addr, u32 size)
+    static u64 MaskedHash(u8* vram, u32 vramSize, u32 addr, u32 size)
     {
         u64 hash = 0;
+        addr &= vramSize - 1;
 
         while (size > 0)
         {
@@ -73,16 +74,18 @@ public:
         return hash;
     }
 
-    bool CheckInvalid(u32 start, u32 size, u64 oldHash, u64* dirty, u8* vram, u32 vramSize)
+    static bool CheckInvalid(u32 start, u32 size, u64 oldHash, u64* dirty, u8* vram, u32 vramSize)
     {
         u32 startBit = start / VRAMDirtyGranularity;
         u32 bitsCount = ((start + size + VRAMDirtyGranularity - 1) / VRAMDirtyGranularity) - startBit;
 
         u32 startEntry = startBit >> 6;
         u64 entriesCount = ((startBit + bitsCount + 0x3F) >> 6) - startEntry;
+        // Each word tracks 64 VRAM chunks. Large textures can wrap more than once.
+        const u32 dirtyWords = vramSize / (VRAMDirtyGranularity * 64);
         for (u32 j = startEntry; j < startEntry + entriesCount; j++)
         {
-            if (GetRangedBitMask(j, startBit, bitsCount) & dirty[j & ((vramSize / VRAMDirtyGranularity)-1)])
+            if (GetRangedBitMask(j, startBit, bitsCount) & dirty[j & (dirtyWords - 1)])
             {
                 if (MaskedHash(vram, vramSize, start, size) != oldHash)
                     return true;
@@ -226,7 +229,7 @@ public:
         }
         else
         {
-            u32 texSize, palAddr = palBase*16, numPalEntries;
+            u32 texSize = 0, palAddr = palBase*16, numPalEntries = 0;
             switch (fmt)
             {
             case 1: texSize = width*height; numPalEntries = 32; break;

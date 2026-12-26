@@ -62,6 +62,16 @@
         </property>
        </widget>
       </item>
+      <item row="3" column="0">
+       <widget class="QCheckBox" name="cbVulkan3D">
+        <property name="text">
+         <string>Vulkan compute 3D</string>
+        </property>
+        <property name="toolTip">
+         <string>Render DS 3D graphics at native resolution using experimental Vulkan compute shaders. Requires Vulkan 2D.</string>
+        </property>
+       </widget>
+      </item>
      </layout>
     </widget>
    </item>
@@ -265,6 +275,7 @@
   <tabstop>cbVulkanEarlyPresent</tabstop>
   <tabstop>cbVulkanFramePacing</tabstop>
   <tabstop>cbVulkan2D</tabstop>
+  <tabstop>cbVulkan3D</tabstop>
  </tabstops>
  <resources/>
  <connections>

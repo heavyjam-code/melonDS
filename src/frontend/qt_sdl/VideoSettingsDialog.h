@@ -84,6 +84,7 @@ private:
     bool oldVulkanEarlyPresent;
     bool oldVulkanFramePacing;
     bool oldVulkan2D;
+    bool oldVulkan3D;
     int oldVSync;
     int oldVSyncInterval;
     int oldSoftThreaded;

@@ -123,7 +123,11 @@ int CalcYFactorX(XSpanSetup span, int x)
 }
 #endif
 
+#ifdef VULKAN
+layout (std430, set = 0, binding = 1) buffer XSpanSetupsBuffer
+#else
 layout (std430, binding = 1) buffer XSpanSetupsBuffer
+#endif
 {
     XSpanSetup XSpanSetups[];
 };
@@ -238,7 +242,11 @@ void EdgeParams_YMajor(bool side, int dx, YSpanSetup span, out int edgelen, out 
 }
 #endif
 
+#ifdef VULKAN
+layout (std430, set = 0, binding = 2) buffer YSpanSetupsBuffer
+#else
 layout (std430, binding = 2) buffer YSpanSetupsBuffer
+#endif
 {
     YSpanSetup YSpanSetups[];
 };
@@ -261,7 +269,11 @@ struct Polygon
     float TextureLayer;
 };
 
+#ifdef VULKAN
+layout (std430, set = 0, binding = 0) readonly buffer PolygonBuffer
+#else
 layout (std430, binding = 0) readonly buffer PolygonBuffer
+#endif
 {
     Polygon Polygons[];
 };
@@ -269,7 +281,11 @@ layout (std430, binding = 0) readonly buffer PolygonBuffer
 
 const std::string BinningBuffer{R"(
 
+#ifdef VULKAN
+layout (std430, set = 0, binding = 6) buffer BinResultBuffer
+#else
 layout (std430, binding = 6) buffer BinResultBuffer
+#endif
 {
     uvec4 VariantWorkCount[MaxVariants];
     uint SortedWorkOffset[MaxVariants];
@@ -298,7 +314,11 @@ const int BinningWorkOffsetsStart = BinningMaskStart+TilesPerLine*TileLines*BinS
             bits 15-31: Y position on screen
 */
 const std::string WorkDescBuffer{R"(
+#ifdef VULKAN
+layout (std430, set = 0, binding = 7) buffer WorkDescBuffer
+#else
 layout (std430, binding = 7) buffer WorkDescBuffer
+#endif
 {
     //uvec2 UnsortedWorkDescs[MaxWorkTiles];
     //uvec2 SortedWorkDescs[MaxWorkTiles];
@@ -311,6 +331,20 @@ const uint WorkDescsSortedStart = WorkDescsUnsortedStart+MaxWorkTiles;
 )"};
 
 const std::string Tilebuffers{R"(
+#ifdef VULKAN
+layout (std430, set = 0, binding = 8) buffer ColorTileBuffer
+{
+    uint ColorTiles[];
+};
+layout (std430, set = 0, binding = 3) buffer DepthTileBuffer
+{
+    uint DepthTiles[];
+};
+layout (std430, set = 0, binding = 4) buffer AttrTileBuffer
+{
+    uint AttrTiles[];
+};
+#else
 layout (std430, binding = 2) buffer ColorTileBuffer
 {
     uint ColorTiles[];
@@ -323,11 +357,16 @@ layout (std430, binding = 4) buffer AttrTileBuffer
 {
     uint AttrTiles[];
 };
+#endif
 
 )"};
 
 const std::string ResultBuffer{R"(
+#ifdef VULKAN
+layout (std430, set = 0, binding = 5) buffer ResultBuffer
+#else
 layout (std430, binding = 5) buffer ResultBuffer
+#endif
 {
     uint ResultValue[];
 };
@@ -352,7 +391,11 @@ const int CoarseBinStride = BinStride/32;
 
 const int MaxVariants = 256;
 
+#ifdef VULKAN
+layout (std140, set = 0, binding = 9) uniform MetaUniform
+#else
 layout (std140, binding = 0) uniform MetaUniform
+#endif
 {
     uint NumPolygons;
     uint NumVariants;
@@ -642,11 +685,34 @@ const std::string InterpSpans =
     YSpanSetupBuffer + R"(
 layout (local_size_x = 32) in;
 
+#ifdef VULKAN
+layout (std430, set = 0, binding = 10) readonly buffer SetupIndicesBuffer
+{
+    uvec2 SetupIndices[];
+};
+#else
 layout (binding = 0, rgba16ui) uniform readonly uimageBuffer SetupIndices;
+#endif
 
 void main()
 {
+#ifdef VULKAN
+    if (gl_GlobalInvocationID.x >= SetupIndices.length() || gl_GlobalInvocationID.x >= XSpanSetups.length())
+        return;
+
+    uvec2 packedSetup = SetupIndices[gl_GlobalInvocationID.x];
+    uvec4 setup = uvec4(
+        packedSetup.x & 0xFFFFU,
+        packedSetup.x >> 16,
+        packedSetup.y & 0xFFFFU,
+        packedSetup.y >> 16
+    );
+    if (setup.x >= NumPolygons || setup.x >= Polygons.length()
+        || setup.y >= YSpanSetups.length() || setup.z >= YSpanSetups.length())
+        return;
+#else
     uvec4 setup = imageLoad(SetupIndices, int(gl_GlobalInvocationID.x));
+#endif
 
     YSpanSetup spanL = YSpanSetups[setup.y];
     YSpanSetup spanR = YSpanSetups[setup.z];
@@ -841,7 +907,14 @@ layout (local_size_x = 32) in;
 
 void main()
 {
+#ifdef VULKAN
+    if (gl_GlobalInvocationID.x < uint(MaxVariants))
+        VariantWorkCount[gl_GlobalInvocationID.x] = uvec4(1U, 1U, 0U, 0U);
+    if (gl_GlobalInvocationID.x == 0U)
+        SortWorkWorkCount = uvec4(0U, 1U, 1U, 0U);
+#else
     VariantWorkCount[gl_GlobalInvocationID.x] = uvec4(1, 1, 0, 0);
+#endif
 }
 
 )";
@@ -852,6 +925,10 @@ layout (local_size_x = ClearCoarseBinMaskLocalSize) in;
 
 void main()
 {
+#ifdef VULKAN
+    if (gl_GlobalInvocationID.x >= uint(TilesPerLine * TileLines))
+        return;
+#endif
     BinningMaskAndOffset[BinningCoarseMaskStart + gl_GlobalInvocationID.x*CoarseBinStride+0] = 0;
     BinningMaskAndOffset[BinningCoarseMaskStart + gl_GlobalInvocationID.x*CoarseBinStride+1] = 0;
 }
@@ -898,8 +975,19 @@ bool BinPolygon(Polygon polygon, ivec2 topLeft, ivec2 botRight)
     int polyInnerTopY = clamp(topLeft.y - polygon.YTop, 0, max(polygonHeight-1, 0));
     int polyInnerBotY = clamp(botRight.y - polygon.YTop, 0, max(polygonHeight-1, 0));
 
+#ifdef VULKAN
+    int xspanTopIdx = polygon.FirstXSpan + polyInnerTopY;
+    int xspanBotIdx = polygon.FirstXSpan + polyInnerBotY;
+    if (xspanTopIdx < 0 || xspanBotIdx < 0
+        || uint(xspanTopIdx) >= XSpanSetups.length()
+        || uint(xspanBotIdx) >= XSpanSetups.length())
+        return false;
+    XSpanSetup xspanTop = XSpanSetups[xspanTopIdx];
+    XSpanSetup xspanBot = XSpanSetups[xspanBotIdx];
+#else
     XSpanSetup xspanTop = XSpanSetups[polygon.FirstXSpan + polyInnerTopY];
     XSpanSetup xspanBot = XSpanSetups[polygon.FirstXSpan + polyInnerBotY];
+#endif
 
     int minXL;
     if (polygon.XMinY >= topLeft.y && polygon.XMinY <= botRight.y)
@@ -929,6 +1017,13 @@ void main()
     int groupIdx = int(gl_WorkGroupID.x);
     ivec2 coarseTile = ivec2(gl_WorkGroupID.yz);
 
+#ifdef VULKAN
+    if (groupIdx >= BinStride
+        || coarseTile.x >= (ScreenWidth / CoarseTileW)
+        || coarseTile.y >= (ScreenHeight / CoarseTileH))
+        return;
+#endif
+
 #if 0
     int localIdx = int(gl_SubGroupInvocationARB);
 #else
@@ -936,6 +1031,9 @@ void main()
 
     if (localIdx == 0)
         mergedMaskShared = 0U;
+#ifdef VULKAN
+    memoryBarrierShared();
+#endif
     barrier();
 #endif
 
@@ -945,7 +1043,11 @@ void main()
     ivec2 coarseBotRight = coarseTopLeft + ivec2(CoarseTileW-1, CoarseTileH-1);
 
     bool binned = false;
+#ifdef VULKAN
+    if (uint(polygonIdx) < NumPolygons && uint(polygonIdx) < Polygons.length())
+#else
     if (polygonIdx < NumPolygons)
+#endif
     {
         binned = BinPolygon(Polygons[polygonIdx], coarseTopLeft, coarseBotRight);
     }
@@ -955,6 +1057,9 @@ void main()
 #else
     if (binned)
         atomicOr(mergedMaskShared, 1U << localIdx);
+#ifdef VULKAN
+    memoryBarrierShared();
+#endif
     barrier();
     uint mergedMask = mergedMaskShared;
 #endif
@@ -999,8 +1104,24 @@ void main()
             int polygonIdx = groupIdx * 32 + bit;
             int variantIdx = Polygons[polygonIdx].Variant;
 
+#ifdef VULKAN
+            uint workSlot = workOffset + uint(idx);
+            if (workSlot < uint(MaxWorkTiles))
+            {
+                if (variantIdx >= 0 && variantIdx < MaxVariants)
+                {
+                    uint inVariantOffset = atomicAdd(VariantWorkCount[variantIdx].z, 1U);
+                    WorkDescs[WorkDescsUnsortedStart + workSlot] = uvec2(tilePositionCombined, bitfieldInsert(uint(polygonIdx), inVariantOffset, 11, 21));
+                }
+                else
+                {
+                    WorkDescs[WorkDescsUnsortedStart + workSlot] = uvec2(0U, 0xFFFFFFFFU);
+                }
+            }
+#else
             int inVariantOffset = int(atomicAdd(VariantWorkCount[variantIdx].z, 1));
             WorkDescs[WorkDescsUnsortedStart + workOffset + idx] = uvec2(tilePositionCombined, bitfieldInsert(polygonIdx, inVariantOffset, 11, 21));
+#endif
 
             idx++;
         }
@@ -1016,6 +1137,17 @@ layout (local_size_x = 32) in;
 
 void main()
 {
+#ifdef VULKAN
+    if (gl_GlobalInvocationID.x == 0U)
+    {
+        uint totalWork = min(VariantWorkCount[0].w, uint(MaxWorkTiles));
+        SortWorkWorkCount = uvec4((totalWork + 31U) / 32U, 1U, 1U, 0U);
+    }
+    if (gl_GlobalInvocationID.x < min(NumVariants, uint(MaxVariants)))
+    {
+        SortedWorkOffset[gl_GlobalInvocationID.x] = atomicAdd(VariantWorkCount[1].w, VariantWorkCount[gl_GlobalInvocationID.x].z);
+    }
+#else
     if (gl_GlobalInvocationID.x < NumVariants)
     {
         if (gl_GlobalInvocationID.x == 0)
@@ -1025,6 +1157,7 @@ void main()
         }
         SortedWorkOffset[gl_GlobalInvocationID.x] = atomicAdd(VariantWorkCount[1].w, VariantWorkCount[gl_GlobalInvocationID.x].z);
     }
+#endif
 }
 
 
@@ -1039,6 +1172,27 @@ layout (local_size_x = 32) in;
 
 void main()
 {
+#ifdef VULKAN
+    uint totalWork = min(VariantWorkCount[0].w, uint(MaxWorkTiles));
+    if (gl_GlobalInvocationID.x < totalWork)
+    {
+        uvec2 workDesc = WorkDescs[WorkDescsUnsortedStart + gl_GlobalInvocationID.x];
+        uint inVariantOffset = bitfieldExtract(workDesc.y, 11, 21);
+        uint polygonIdx = bitfieldExtract(workDesc.y, 0, 11);
+        if (inVariantOffset >= uint(MaxWorkTiles) || polygonIdx >= NumPolygons || polygonIdx >= Polygons.length())
+            return;
+
+        int variantIdx = Polygons[polygonIdx].Variant;
+        if (variantIdx < 0 || variantIdx >= MaxVariants)
+            return;
+
+        uint sortedIndex = SortedWorkOffset[variantIdx] + inVariantOffset;
+        if (sortedIndex < uint(MaxWorkTiles))
+        {
+            WorkDescs[WorkDescsSortedStart + sortedIndex] = uvec2(workDesc.x, bitfieldInsert(workDesc.y, gl_GlobalInvocationID.x, 11, 21));
+        }
+    }
+#else
     if (gl_GlobalInvocationID.x < VariantWorkCount[0].w)
     {
         uvec2 workDesc = WorkDescs[WorkDescsUnsortedStart + gl_GlobalInvocationID.x];
@@ -1049,6 +1203,7 @@ void main()
         int sortedIndex = int(SortedWorkOffset[variantIdx]) + inVariantOffset;
         WorkDescs[WorkDescsSortedStart + sortedIndex] = uvec2(workDesc.x, bitfieldInsert(workDesc.y, gl_GlobalInvocationID.x, 11, 21));
     }
+#endif
 }
 
 )";
@@ -1062,6 +1217,21 @@ const std::string Rasterise =
 
 layout (local_size_x = TileSize, local_size_y = TileSize) in;
 
+#ifdef VULKAN
+#ifdef UseTexture
+layout (set = 0, binding = 11) uniform usampler2DArray CurrentTexture;
+layout (set = 0, binding = 12) uniform sampler2DArray Capture128Texture;
+layout (set = 0, binding = 13) uniform sampler2DArray Capture256Texture;
+#endif
+
+layout (push_constant, std430) uniform RasterisePushConstants
+{
+    layout (offset = 0) uint CurVariant;
+    layout (offset = 8) vec2 InvTextureSize;
+    layout (offset = 16) int TexIsCapture;
+    layout (offset = 20) float CaptureYOffset;
+};
+#else
 layout (binding = 0) uniform usampler2DArray CurrentTexture;
 layout (binding = 1) uniform sampler2DArray Capture128Texture;
 layout (binding = 2) uniform sampler2DArray Capture256Texture;
@@ -1070,18 +1240,42 @@ layout (location = 0) uniform uint CurVariant;
 layout (location = 1) uniform vec2 InvTextureSize;
 layout (location = 2) uniform int TexIsCapture;
 layout (location = 3) uniform float CaptureYOffset;
+#endif
 
 void main()
 {
+#ifdef VULKAN
+    if (CurVariant >= uint(MaxVariants) || gl_WorkGroupID.z >= uint(MaxWorkTiles))
+        return;
+    uint sortedSlot = SortedWorkOffset[CurVariant] + gl_WorkGroupID.z;
+    if (sortedSlot >= uint(MaxWorkTiles))
+        return;
+    uvec2 workDesc = WorkDescs[WorkDescsSortedStart + sortedSlot];
+    uint polygonIdx = bitfieldExtract(workDesc.y, 0, 11);
+    uint workIdx = bitfieldExtract(workDesc.y, 11, 21);
+    if (polygonIdx >= NumPolygons || polygonIdx >= Polygons.length() || workIdx >= uint(MaxWorkTiles))
+        return;
+    Polygon polygon = Polygons[polygonIdx];
+    ivec2 position = ivec2(bitfieldExtract(workDesc.x, 0, 16), bitfieldExtract(workDesc.x, 16, 16)) + ivec2(gl_LocalInvocationID.xy);
+    int tileOffset = int(workIdx) * TileSize * TileSize + TileSize * int(gl_LocalInvocationID.y) + int(gl_LocalInvocationID.x);
+#else
     uvec2 workDesc = WorkDescs[WorkDescsSortedStart + SortedWorkOffset[CurVariant] + gl_WorkGroupID.z];
     Polygon polygon = Polygons[bitfieldExtract(workDesc.y, 0, 11)];
     ivec2 position = ivec2(bitfieldExtract(workDesc.x, 0, 16), bitfieldExtract(workDesc.x, 16, 16)) + ivec2(gl_LocalInvocationID.xy);
     int tileOffset = int(bitfieldExtract(workDesc.y, 11, 21)) * TileSize * TileSize + TileSize * int(gl_LocalInvocationID.y) + int(gl_LocalInvocationID.x);
+#endif
 
     uint color = 0U;
     if (position.y >= polygon.YTop && position.y < polygon.YBot)
     {
+#ifdef VULKAN
+        int xspanIdx = polygon.FirstXSpan + (position.y - polygon.YTop);
+        if (xspanIdx >= 0 && uint(xspanIdx) < XSpanSetups.length())
+        {
+        XSpanSetup xspan = XSpanSetups[xspanIdx];
+#else
         XSpanSetup xspan = XSpanSetups[polygon.FirstXSpan + (position.y - polygon.YTop)];
+#endif
 
         bool insideLeftEdge = position.x < xspan.InsideStart;
         bool insideRightEdge = position.x >= xspan.InsideEnd;
@@ -1124,6 +1318,12 @@ void main()
 
                 attr |= uint(cov) << 8;
             }
+#ifdef VULKAN
+            else if ((attr & 0xFU) != 0U)
+            {
+                attr |= 0x1F00U;
+            }
+#endif
 
             uint z;
             int u, v, vr, vg, vb;
@@ -1178,7 +1378,11 @@ void main()
             uint polyalpha = bitfieldExtract(polygon.Attr, 16, 5);
 
 #ifdef Toon
+#ifdef VULKAN
+            uint tooncolor = ToonTable[clamp(vr >> 1, 0, 31)].r;
+#else
             uint tooncolor = ToonTable[vr >> 1].r;
+#endif
             vr = int(bitfieldExtract(tooncolor, 0, 8));
             vg = int(bitfieldExtract(tooncolor, 8, 8));
             vb = int(bitfieldExtract(tooncolor, 16, 8));
@@ -1236,7 +1440,11 @@ void main()
 #endif
 
 #ifdef Highlight
+#ifdef VULKAN
+            uint tooncolor = ToonTable[clamp(vr >> 1, 0, 31)].r;
+#else
             uint tooncolor = ToonTable[vr >> 1].r;
+#endif
 
             r = min(r + int(bitfieldExtract(tooncolor, 0, 8)), 63);
             g = min(g + int(bitfieldExtract(tooncolor, 8, 8)), 63);
@@ -1258,6 +1466,9 @@ void main()
             DepthTiles[tileOffset] = z;
 #endif
         }
+#ifdef VULKAN
+        }
+#endif
     }
 
     ColorTiles[tileOffset] = color;
@@ -1271,8 +1482,13 @@ const std::string DepthBlend =
     ResultBuffer +
     BinningBuffer + R"(
 
+#ifdef VULKAN
+layout (set = 0, binding = 14) uniform usampler2D ClearBitmapColor;
+layout (set = 0, binding = 15) uniform usampler2D ClearBitmapDepth;
+#else
 layout (binding = 0) uniform usampler2D ClearBitmapColor;
 layout (binding = 1) uniform usampler2D ClearBitmapDepth;
+#endif
 
 layout (local_size_x = TileSize, local_size_y = TileSize) in;
 
@@ -1299,7 +1515,11 @@ void PlotTranslucent(inout uint color, inout uint depth, inout uint attr, bool i
         uint dstA = color & 0x1F000000U;
 
         uint alpha = (srcA >> 24) + 1;
+#ifdef VULKAN
+        if (dstA != 0U && (DispCnt & 8U) != 0U)
+#else
         if (dstA != 0)
+#endif
         {
             srcRB = ((srcRB * alpha) + (dstRB * (32-alpha))) >> 5;
             srcG = ((srcG * alpha) + (dstG * (32-alpha))) >> 5;
@@ -1330,12 +1550,20 @@ void ProcessCoarseMask(int linearTile, uint coarseMask, uint coarseOffset,
             uint fineIdx = findLSB(fineMask);
             fineMask &= ~(1U << fineIdx);
 
+#ifdef VULKAN
+            if (workIdx >= uint(MaxWorkTiles))
+                break;
+#endif
             uint pixelindex = tileInnerOffset + workIdx * TileSize * TileSize;
             uint tileColor = ColorTiles[pixelindex];
             workIdx++;
 
             uint polygonIdx = fineIdx + (coarseBit + coarseOffset) * 32;
 
+#ifdef VULKAN
+            if (polygonIdx >= NumPolygons || polygonIdx >= Polygons.length())
+                continue;
+#endif
             if (tileColor != 0U)
             {
                 uint polygonAttr = Polygons[polygonIdx].Attr;
@@ -1364,7 +1592,11 @@ void ProcessCoarseMask(int linearTile, uint coarseMask, uint coarseOffset,
                         if ((stencil & 1U) == 0U)
                             writeSecondLayer = true;
                         if ((stencil & 2U) == 0U)
+#ifdef VULKAN
+                            dstattr &= ~0xFU;
+#else
                             dstattr &= ~0x3U;
+#endif
                     }
 
                     uint dstDepth = writeSecondLayer ? depth.y : depth.x;
@@ -1377,7 +1609,11 @@ void ProcessCoarseMask(int linearTile, uint coarseMask, uint coarseOffset,
 #endif
                         : tileDepth < dstDepth))
                     {
+#ifdef VULKAN
+                        if ((dstattr & 0xFU) == 0U || writeSecondLayer)
+#else
                         if ((dstattr & 0x3U) == 0U || writeSecondLayer)
+#endif
                             continue;
 
                         writeSecondLayer = true;
@@ -1402,7 +1638,11 @@ void ProcessCoarseMask(int linearTile, uint coarseMask, uint coarseOffset,
 
                         if (!writeSecondLayer)
                         {
+#ifdef VULKAN
+                            if ((DispCnt & (1U<<4)) != 0U && (srcAttr & 0xFU) != 0U)
+#else
                             if ((srcAttr & 0x3U) != 0U)
+#endif
                             {
                                 color.y = color.x;
                                 depth.y = depth.x;
@@ -1429,7 +1669,11 @@ void ProcessCoarseMask(int linearTile, uint coarseMask, uint coarseOffset,
                             // blend into both layers
                             PlotTranslucent(color.x, depth.x, attr.x, isShadow, tileColor, srcA, tileDepth, srcAttr, writeDepth);
                         }
+#ifdef VULKAN
+                        if (writeSecondLayer || (dstattr & 0xFU) != 0U)
+#else
                         if (writeSecondLayer || (dstattr & 0x3U) != 0U)
+#endif
                         {
                             PlotTranslucent(color.y, depth.y, attr.y, isShadow, tileColor, srcA, tileDepth, srcAttr, writeDepth);
                         }
@@ -1450,7 +1694,11 @@ void ProcessCoarseMask(int linearTile, uint coarseMask, uint coarseOffset,
                         : tileDepth < depth.x))
                         stencil = 0x1U;
 
+#ifdef VULKAN
+                    if ((dstattr & 0xFU) != 0U)
+#else
                     if ((dstattr & 0x3U) != 0U)
+#endif
                     {
                         if (!(equalDepthTest
 #ifdef WBuffer
@@ -1470,6 +1718,10 @@ void ProcessCoarseMask(int linearTile, uint coarseMask, uint coarseOffset,
 
 void main()
 {
+#ifdef VULKAN
+    if (gl_WorkGroupID.x >= uint(TilesPerLine) || gl_WorkGroupID.y >= uint(TileLines))
+        return;
+#endif
     int linearTile = int(gl_WorkGroupID.x + (gl_WorkGroupID.y * TilesPerLine));
 
     uint coarseMaskLo = BinningMaskAndOffset[BinningCoarseMaskStart + linearTile*CoarseBinStride + 0];
@@ -1514,7 +1766,14 @@ const std::string FinalPass =
 
 layout (local_size_x = 32) in;
 
+#ifdef VULKAN
+layout (std430, set = 0, binding = 16) writeonly buffer FinalFBBuffer
+{
+    uint FinalFB[];
+};
+#else
 layout (binding = 0, rgba8) writeonly uniform image2D FinalFB;
+#endif
 
 uint BlendFog(uint color, uint depth)
 {
@@ -1540,7 +1799,12 @@ uint BlendFog(uint color, uint depth)
     uint density =
         ((ToonTable[densityid].g * (0x20000U-densityfrac)) +
          (ToonTable[densityid+1].g * densityfrac)) >> 17;
+#ifdef VULKAN
+    if (density >= 127U)
+        density = 128U;
+#else
     density = min(density, 128U);
+#endif
 
     uint colorRB = color & 0x3F003FU;
     uint colorGA = (color >> 8) & 0x3F003FU;
@@ -1561,6 +1825,10 @@ uint BlendFog(uint color, uint depth)
 
 void main()
 {
+#ifdef VULKAN
+    if (gl_GlobalInvocationID.x >= uint(ScreenWidth) || gl_GlobalInvocationID.y >= uint(ScreenHeight))
+        return;
+#endif
     int srcX = int(gl_GlobalInvocationID.x);
     int resultOffset = int(srcX) + int(gl_GlobalInvocationID.y) * ScreenWidth;
 
@@ -1626,10 +1894,20 @@ void main()
 
 #ifdef AntiAliasing
     // resolve anti-aliasing
+#ifdef VULKAN
+    if ((attr.x & 0xFU) != 0U)
+#else
     if ((attr.x & 0x3U) != 0)
+#endif
     {
         uint coverage = (attr.x >> 8) & 0x1FU;
 
+#ifdef VULKAN
+        if (coverage == 0x1FU)
+        {
+        }
+        else
+#endif
         if (coverage != 0)
         {
             uint topRB = color.x & 0x3F003FU;
@@ -1670,9 +1948,14 @@ void main()
     //if ((gl_GlobalInvocationID.y % 8) == 7 || (gl_GlobalInvocationID.y % 8) == 7)
     //    color.x = 0x1F00001FU | 0x40000000U;
 
+#ifdef VULKAN
+    if (uint(resultOffset) < FinalFB.length())
+        FinalFB[resultOffset] = color.x & 0x1F3F3F3FU;
+#else
     vec4 result = vec4(color.x & 0x3FU, bitfieldExtract(color.x, 8, 8), bitfieldExtract(color.x, 16, 8), bitfieldExtract(color.x, 24, 8));
     result /= vec4(63.0, 63.0, 63.0, 31.0);
     imageStore(FinalFB, ivec2(gl_GlobalInvocationID.xy), result);
+#endif
 }
 
 )";

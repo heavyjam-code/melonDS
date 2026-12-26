@@ -72,3 +72,4 @@ endif()
 # Renderers which share the presenter's device through VulkanDeviceView.h. They can use the
 # variables set above.
 include("${CMAKE_CURRENT_LIST_DIR}/Vulkan2D.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/Vulkan3D.cmake")

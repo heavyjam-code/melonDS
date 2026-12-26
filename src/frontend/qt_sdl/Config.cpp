@@ -100,6 +100,7 @@ DefaultList<bool> DefaultBools =
     {"Screen.VulkanEarlyPresent", false},
     {"Screen.VulkanFramePacing", false},
     {"Screen.Vulkan2D", false},
+    {"Screen.Vulkan3D", false},
     {"3D.Soft.Threaded", true},
     {"3D.GL.HiresCoordinates", true},
     {"LimitFPS", true},

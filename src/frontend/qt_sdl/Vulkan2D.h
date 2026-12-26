@@ -28,10 +28,10 @@ class Renderer;
 class NDS;
 
 // Submission, presentation and destruction on this device must be serialized.
-// This implementation always uses the native software 3D reference.
+// A missing compute-3D pipeline can fall back independently of the 2D pipeline.
 std::unique_ptr<Renderer> CreateVulkanRenderer(
     NDS& nds, const std::shared_ptr<VulkanPresenter::Device>& device, bool compute3D);
 
-/// 0 for software, 1 for Vulkan 2D.
+/// 0 for software, 1 for Vulkan 2D, 2 for Vulkan 2D and 3D.
 int VulkanRendererLevel(const Renderer& renderer) noexcept;
 }

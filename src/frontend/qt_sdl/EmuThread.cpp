@@ -137,7 +137,7 @@ void EmuThread::updateVideoSettings()
         next.early = cfg.GetBool("Screen.VulkanEarlyPresent");
         next.pacing = cfg.GetBool("Screen.VulkanFramePacing");
         if (cfg.GetBool("Screen.Vulkan2D"))
-            next.vulkanLevel = 1;
+            next.vulkanLevel = cfg.GetBool("Screen.Vulkan3D") ? 2 : 1;
     }
 #endif
     QMutexLocker lock(&videoConfigMutex);
@@ -650,6 +650,7 @@ void EmuThread::reportVulkanRenderer()
     }
     switch (activeVulkanLevel)
     {
+    case 2: LatencyTrace::Mark("video.renderer.vulkan_3d"); break;
     case 1: LatencyTrace::Mark("video.renderer.vulkan_2d"); break;
     default: LatencyTrace::Mark("video.renderer.software"); break;
     }
@@ -1085,7 +1086,7 @@ void EmuThread::updateRenderer()
                 if (level)
                 {
                     if (auto device = emuInstance->vulkanDevice.lock())
-                        renderer = CreateVulkanRenderer(*nds, device, false);
+                        renderer = CreateVulkanRenderer(*nds, device, level == 2);
                 }
 #endif
                 if (!renderer)

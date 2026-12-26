@@ -19,6 +19,7 @@
 #include "Vulkan2D.h"
 #include "Vulkan2DState.h"
 #include "Vulkan2D_comp.h"
+#include "Vulkan3D.h"
 #include "VulkanDeviceView.h"
 
 #include "GPU_Soft.h"
@@ -413,14 +414,16 @@ class VulkanRenderer final : public SoftRenderer
 {
 public:
     VulkanRenderer(NDS& nds, const VulkanDeviceView& view) : SoftRenderer(nds), compositor(view) {}
-    bool Initialize();
+    bool Initialize(const VulkanDeviceView& view, bool compute3D);
     void Reset() override;
     void Stop() override;
     void PreSavestate() override;
+    void Start3DRendering() override;
+    void Finish3DRendering() override;
     void DrawScanline(u32 line) override;
     void VBlank() override { Flush(); }
     void SwapBuffers() override;
-    int Level() const { return active ? 1 : 0; }
+    int Level() const { return !active ? 0 : standby3D ? 2 : 1; }
 
 private:
     bool GetDrawingSoftwareFrame(SoftwareFrame& frame) const noexcept override
@@ -429,22 +432,71 @@ private:
     }
     void ResetBatch();
     void Flush();
+    bool Check3D(bool forceSoftware = false);
     void UpdateVRAM(u32 engine);
     void Record(Scanline2D& dst, melonDS::GPU2D& regs, u32 row, bool capture2D);
 
     Compositor compositor;
     SoftRenderer2D* engines[2] {};
+    std::unique_ptr<Renderer3D> standby3D;
     PageTable tables[2];
     u32 first = 0, rows = 0, used = 0;
     bool active = true;
     bool failedFrame = false;
 };
 
-bool VulkanRenderer::Initialize()
+bool VulkanRenderer::Initialize(const VulkanDeviceView& view, bool compute3D)
 {
     engines[0] = dynamic_cast<SoftRenderer2D*>(Rend2D_A.get());
     engines[1] = dynamic_cast<SoftRenderer2D*>(Rend2D_B.get());
-    return engines[0] && engines[1] && compositor.Init();
+    if (!engines[0] || !engines[1] || !compositor.Init())
+        return false;
+    if (compute3D)
+    {
+        auto renderer = CreateVulkan3D(GPU.GPU3D, view);
+        if (renderer)
+        {
+            // Keep an unthreaded, uninitialized reference for a device failure.
+            // Threaded software rendering can be selected again on reconfigure.
+            standby3D = std::move(Rend3D);
+            Rend3D = std::move(renderer);
+        }
+        else
+        {
+            LatencyTrace::Mark("vk.3d.fallback");
+            Platform::Log(Platform::Warn, "Vulkan 3D initialization failed, using software 3D.\n");
+        }
+    }
+    return true;
+}
+
+bool VulkanRenderer::Check3D(bool forceSoftware)
+{
+    if (!standby3D || (!forceSoftware && !Vulkan3DHasFailed(*Rend3D)))
+        return false;
+
+    LatencyTrace::Mark("vk.3d.fallback");
+    Platform::Log(Platform::Warn, "Vulkan renderer failed, replaying the scene in software.\n");
+    Rend3D = std::move(standby3D);
+    Rend3D->Reset();
+    // A repeated scene has no previous software image to reuse. Keep this
+    // retry synchronous, even if the failure happened during GetLine().
+    const bool repeated = std::exchange(GPU.GPU3D.RenderFrameIdentical, false);
+    Rend3D->RenderFrame();
+    GPU.GPU3D.RenderFrameIdentical = repeated;
+    return true;
+}
+
+void VulkanRenderer::Start3DRendering()
+{
+    Rend3D->RenderFrame();
+    Check3D();
+}
+
+void VulkanRenderer::Finish3DRendering()
+{
+    Rend3D->FinishRendering();
+    Check3D();
 }
 
 void VulkanRenderer::ResetBatch()
@@ -472,6 +524,8 @@ void VulkanRenderer::Stop()
 void VulkanRenderer::PreSavestate()
 {
     Flush();
+    if (standby3D)
+        Finish3DRendering();
     SoftRenderer::PreSavestate();
 }
 
@@ -504,6 +558,7 @@ void VulkanRenderer::Flush()
         active = false;
         LatencyTrace::Mark("vk.2d.fallback");
         Platform::Log(Platform::Warn, "Vulkan 2D submission failed, using software rendering.\n");
+        Check3D(true);
     }
     ResetBatch();
 }
@@ -640,6 +695,8 @@ void VulkanRenderer::DrawScanline(u32 row)
     }
 
     Output3D = Rend3D->GetLine(GPU.VCount);
+    if (Check3D())
+        Output3D = Rend3D->GetLine(GPU.VCount);
 
     const u32 capture = GPU.CaptureCnt;
     const u32 size = (capture >> 20) & 3;
@@ -667,13 +724,13 @@ void VulkanRenderer::DrawScanline(u32 row)
 } // namespace Vulkan2D
 
 std::unique_ptr<Renderer> CreateVulkanRenderer(
-    NDS& nds, const std::shared_ptr<VulkanPresenter::Device>& device, bool /*compute3D*/)
+    NDS& nds, const std::shared_ptr<VulkanPresenter::Device>& device, bool compute3D)
 {
     VulkanDeviceView view {};
     if (!GetVulkanDeviceView(device, view))
         return nullptr;
     auto renderer = std::make_unique<Vulkan2D::VulkanRenderer>(nds, view);
-    if (!renderer->Initialize())
+    if (!renderer->Initialize(view, compute3D))
         return nullptr;
     return renderer;
 }
