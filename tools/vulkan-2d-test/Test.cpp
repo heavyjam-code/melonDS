@@ -372,27 +372,25 @@ bool TestLines(bool compute)
     return (directScenes > previousScenes) == compute;
 }
 
-// Use the full physical bank as a 256x256 direct-color texture. The 192
-// visible rows include both captured pixels and the untouched bank tail.
-void SetTextureScene(GPU& gpu, u32 bank)
+void SetQuad(GPU3D& scene, u32 left, u32 top, u32 width, u32 height)
 {
-    auto& scene = gpu.GPU3D;
     auto& poly = scene.PolygonRAM[0];
     poly = {};
     poly.NumVertices = 4;
     poly.FacingView = true;
     poly.VBottom = 2;
-    poly.YBottom = 192;
-    poly.XBottom = 256;
+    poly.YTop = top;
+    poly.XTop = left;
+    poly.YBottom = top + height;
+    poly.XBottom = left + width;
     poly.Attr = (31 << 16) | (1 << 24);
-    poly.TexParam = (7u << 26) | (5u << 20) | (5u << 23);
     for (int j = 0; j < 4; ++j)
     {
         auto& vertex = scene.VertexRAM[j];
         vertex = {};
         poly.Vertices[j] = &vertex;
-        vertex.FinalPosition[0] = j >= 2 ? 256 : 0;
-        vertex.FinalPosition[1] = (j == 1 || j == 2) ? 192 : 0;
+        vertex.FinalPosition[0] = j >= 2 ? left + width : left;
+        vertex.FinalPosition[1] = (j == 1 || j == 2) ? top + height : top;
         vertex.TexCoords[0] = vertex.FinalPosition[0] * 16;
         vertex.TexCoords[1] = vertex.FinalPosition[1] * 16;
         for (int i = 0; i < 3; ++i)
@@ -402,6 +400,15 @@ void SetTextureScene(GPU& gpu, u32 bank)
     }
     scene.RenderPolygonRAM[0] = &poly;
     scene.RenderNumPolygons = 1;
+}
+
+// Use the full physical bank as a 256x256 direct-color texture. The 192
+// visible rows include both captured pixels and the untouched bank tail.
+void SetTextureScene(GPU& gpu, u32 bank)
+{
+    auto& scene = gpu.GPU3D;
+    SetQuad(scene, 0, 0, 256, 192);
+    scene.PolygonRAM[0].TexParam = (7u << 26) | (5u << 20) | (5u << 23);
     scene.RenderDispCnt = 1;
     scene.RenderXPos = 0;
     scene.RenderFrameIdentical = false;
@@ -510,6 +517,154 @@ bool TestCaptureReuse()
         }
     }
     std::puts("Capture sizes and banks A-D reused on GPU, invalidated by byte changes and overlapping maps.");
+    return true;
+}
+
+void StartDualScreenFrame(NDS& nds, u32 frame)
+{
+    auto& gpu = nds.GPU;
+    const u32 target = 2 + (frame & 1);
+    nds.PowerControl9 = 0x020f | (frame & 1 ? 0 : 0x8000);
+    gpu.SetPowerCnt(nds.PowerControl9);
+    gpu.MapVRAM_CD(target, 0x80);     // LCDC capture destination
+    gpu.MapVRAM_CD(target ^ 1, 0x84); // C is sub BG, D is sub OBJ
+    gpu.CaptureCnt = 0x81300000u | (target << 16);
+    gpu.GPU2D_A.DispCnt = 0x10108; // regular display, BG0 is 3D
+
+    auto& sub = gpu.GPU2D_B;
+    if (target == 3)
+    {
+        sub.DispCnt = 0x10405; // BG2, mode 5, 256x256 direct bitmap
+        sub.BGCnt[2] = 0x4084;
+        sub.BGXRef[0] = sub.BGYRef[0] = 0;
+        sub.BGRotA[0] = sub.BGRotD[0] = 256;
+    }
+    else
+    {
+        // Twelve 64x64 direct-color objects read the 256-pixel stride of D.
+        sub.DispCnt = 0x11020;
+        auto* oam = reinterpret_cast<u16*>(gpu.OAM + 0x400);
+        for (u32 i = 0; i < 128; ++i)
+        {
+            oam[4 * i] = i < 12 ? 0x0c00 | ((i / 4) * 64) : 0x0200;
+            oam[4 * i + 1] = 0xc000 | ((i % 4) * 64);
+            oam[4 * i + 2] = 0xf000 | ((i / 4) * 256) | ((i % 4) * 8);
+        }
+    }
+    // The mode change happened in VBlank. Prime the delayed display enables
+    // and line-zero OBJ evaluator before driving the visible LCD callbacks.
+    for (auto* regs : {&gpu.GPU2D_A, &gpu.GPU2D_B})
+    {
+        std::fill_n(regs->DispCntLatch, 3, regs->DispCnt);
+        regs->UpdateRegistersPreDraw(true);
+    }
+    gpu.GetRenderer().DrawSprites(0);
+    auto& scene = gpu.GPU3D;
+    SetQuad(scene, 12 + 25 * frame, 38, 63, 66);
+    scene.RenderDispCnt = 0;
+    scene.RenderClearAttr1 = 0x1f0000 | (((frame + 1) * 3) << 10);
+    scene.RenderClearAttr2 = 0x7fff;
+    scene.RenderFrameIdentical = false;
+    gpu.GetRenderer().Start3DRendering();
+    gpu.StartFrame();
+}
+
+bool TestAlternating3D()
+{
+    auto reference = std::make_unique<NDS>();
+    auto vulkan = std::make_unique<NDS>();
+    for (auto* nds : {reference.get(), vulkan.get()})
+    {
+        nds->Reset();
+        nds->Start();
+    }
+    auto& cpu = reference->GPU;
+    auto& vk = vulkan->GPU;
+    vk.SetRenderer(CreateVulkanRenderer(*vulkan, {}, true));
+    const unsigned initialDirect = directScenes;
+    std::vector<u16> previous(256 * 192);
+    constexpr u32 Frames = 7; // prime C, then replay each bank three times
+    constexpr u32 Marker = 127 * 256 + 151;
+    for (u32 frame = 0; frame < Frames; ++frame)
+    {
+        const u32 target = 2 + (frame & 1);
+        StartDualScreenFrame(*reference, frame);
+        StartDualScreenFrame(*vulkan, frame);
+        for (u32 y = 0; y < 192; ++y)
+        {
+            for (auto* nds : {reference.get(), vulkan.get()})
+            {
+                auto& gpu = nds->GPU;
+                if (frame && y == 58)
+                {
+                    // A CPU halfword edit to the old capture must appear on a
+                    // later row without disturbing either adjacent pixel.
+                    const u32 addr = 2 * Marker;
+                    if (target == 3)
+                    {
+                        gpu.SyncVRAM_BBG(addr, true);
+                        gpu.WriteVRAM_BBG<u16>(addr, 0x83e0);
+                    }
+                    else
+                    {
+                        gpu.SyncVRAM_BOBJ(addr, true);
+                        gpu.WriteVRAM_BOBJ<u16>(addr, 0x83e0);
+                    }
+                    previous[Marker] = 0x83e0;
+                }
+                nds->CancelEvent(Event_LCD);
+                gpu.StartHBlank(y);
+                nds->CancelEvent(Event_LCD);
+                gpu.StartScanline(y + 1);
+            }
+            if (std::memcmp(cpu.VRAM[target] + y * 512, vk.VRAM[target] + y * 512, 512))
+                return false;
+        }
+        for (auto* nds : {reference.get(), vulkan.get()})
+        {
+            nds->CancelEvent(Event_LCD);
+            nds->GPU.FinishFrame(263);
+        }
+        if (VulkanRendererLevel(vk.GetRenderer()) != 2 ||
+            !SameScreens(cpu.GetRenderer(), vk.GetRenderer(), 300 + frame) ||
+            std::memcmp(cpu.VRAM_C, vk.VRAM_C, sizeof(cpu.VRAM_C)) ||
+            std::memcmp(cpu.VRAM_D, vk.VRAM_D, sizeof(cpu.VRAM_D)))
+            return false;
+
+        SoftwareFrame pixels {};
+        if (!vk.GetSoftwareFrame(pixels))
+            return false;
+        const auto* live = pixels.planes[frame & 1];
+        const auto* replay = pixels.planes[(frame & 1) ^ 1];
+        const u32 center = 60 * 256 + 30 + 25 * frame;
+        if (live[center] != 0xffffffffu || live[0] == live[center] || live[0] == replay[0])
+            return false;
+        if (frame)
+        {
+            // Independent check of the old capture's native 555 -> 666 -> 888
+            // conversion, including the CPU edit, on the opposite LCD.
+            for (u32 i = 0; i < previous.size(); ++i)
+            {
+                const u32 word = previous[i];
+                const u32 rgb = ((word & 31) << 19) | ((word & 0x3e0) << 6) | ((word & 0x7c00) >> 7);
+                const u32 expected = 0xff000000u | rgb | ((rgb & 0xc0c0c0u) >> 6);
+                if (replay[i] != expected)
+                {
+                    std::fprintf(stderr, "Replay frame %u pixel %u expected %08x, got %08x\n",
+                                 frame, i, expected, replay[i]);
+                    return false;
+                }
+            }
+        }
+        std::memcpy(previous.data(), cpu.VRAM[target], previous.size() * sizeof(u16));
+        if (previous[center] != 0xffff || previous[0] != (0x8000 | (((frame + 1) * 3) << 10)))
+            return false;
+    }
+    Vulkan3DStats stats {};
+    if (!GetVulkan3DStats(vk.GetRenderer(), stats) || stats.submitted != Frames ||
+        directScenes - initialDirect != Frames)
+        return false;
+    std::puts("Seven alternating 3D scenes matched both LCDs and banks C/D, including six edited replays.");
     return true;
 }
 
@@ -719,7 +874,7 @@ bool GetVulkanDeviceView(const std::shared_ptr<VulkanPresenter::Device>&, Vulkan
 
 int main()
 {
-    const bool ok = InitDevice() && TestLines(false) && TestLines(true) && TestCaptureReuse() &&
+    const bool ok = InitDevice() && TestLines(false) && TestLines(true) && TestCaptureReuse() && TestAlternating3D() &&
                     TestHandoff() && TestEarlyPublication() && Test3DFallback() && TestVulkan3D(device);
     ShutdownDevice();
     std::printf("%s, %u Vulkan validation errors\n", ok ? "PASS" : "FAIL", validationErrors.load());

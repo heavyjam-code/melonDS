@@ -33,8 +33,15 @@ The tests cover
 - Active-line physical capture contents and dirty bits, wrapped capture offsets,
   direct-color texture reuse at all four capture sizes across banks A–D, and
   invalidation after a one-byte VRAM change or a second overlapping mapping.
-  The test checks the texture-copy counters and that 2D
-  really bound the scene's storage buffer.
+  The test checks the texture-copy counters and verifies that the compositor
+  bound the scene's storage buffer.
+- Seven distinct 3D scenes alternating between the physical LCDs, with
+  capture banks C and D remapped for replay on the opposite screen. Bank C
+  feeds a direct-color background and bank D feeds twelve bitmap sprites.
+  The test compares all 688,128 displayed pixels and both banks with software,
+  then independently checks every pixel of the six prior-frame replays,
+  including a mid-frame CPU halfword edit. It drives the LCD callbacks
+  directly and primes the display enables that would settle during VBlank.
 - Native VBlank frame identity, on-demand CPU views, missing and repeated
   VBlank, partial batches, save/load, retained image ownership after renderer
   changes, and software recovery after submission or wait failures. A write
