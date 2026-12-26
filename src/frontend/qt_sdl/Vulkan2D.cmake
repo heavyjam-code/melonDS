@@ -1,5 +1,6 @@
-# Native DS pixel compositor. Target SPIR-V 1.5 to avoid a maintenance4
-# dependency for the shader's fixed 64-thread workgroup on Vulkan 1.3.
+# DS pixel compositor with a specialization constant for the display scale.
+# Target SPIR-V 1.5 to avoid a maintenance4 dependency for the shader's
+# fixed 64-thread workgroup on Vulkan 1.3.
 if (VULKAN_GLSL_COMPILER_NAME STREQUAL "glslc")
     set(VULKAN_2D_FLAGS --target-env=vulkan1.2 -O -Werror)
 else()

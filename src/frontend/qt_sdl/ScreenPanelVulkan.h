@@ -43,6 +43,7 @@ private:
     void setupScreenLayout() override;
     void osdRenderItem(OSDItem* item) override;
     bool buildLayers(VulkanPresenter::BatchItem& item);
+    void reportPixelFallback(bool rejected);
     void finishPresent(VulkanPresenter::Result result);
     void requestFallback();
 
@@ -78,11 +79,11 @@ private:
     std::unique_ptr<VulkanPresenter> presenter;
     // The presenter owns the device. Use its identity only for batching.
     const VulkanPresenter::Device* deviceId = nullptr;
-    VkDevice renderDevice = VK_NULL_HANDLE;
     VulkanFrameSource submittedSource;
     std::shared_ptr<const Scene> submittedScene;
     std::vector<VulkanPresenter::Layer> layers;
     bool failed = false;
+    bool rejectionReported = false;
 };
 
 #endif // SCREENPANELVULKAN_H

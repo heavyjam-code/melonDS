@@ -49,9 +49,6 @@ bool ScreenPanelVulkan::initialize(std::shared_ptr<VulkanPresenter::Device>& dev
     presenter = std::make_unique<VulkanPresenter>(device, reinterpret_cast<void*>(winId()));
     presenter->setTraceWindow(mainWindow->getWindowID());
     deviceId = device.get();
-    VulkanDeviceView view {};
-    if (GetVulkanDeviceView(device, view))
-        renderDevice = view.device;
     return presenter->valid();
 }
 
@@ -175,14 +172,20 @@ bool ScreenPanelVulkan::buildLayers(VulkanPresenter::BatchItem& item)
         const auto frameID = gpu.GetPresentationFrameId();
         const bool early = gpu.IsPublishingDrawingFrame();
         SoftwareFrame frame;
-        const bool direct = frameID && renderDevice &&
-            GetVulkanFrameSource(gpu.GetRenderer(), submittedSource) &&
-            submittedSource.device == renderDevice && submittedSource.image && submittedSource.owner;
+        const bool available = frameID && GetVulkanFrameSource(gpu.GetRenderer(), submittedSource);
+        const bool direct = available && presenter->accepts(submittedSource);
         if (!direct)
             submittedSource = {};
+#ifdef MELONDS_VULKAN_PROBE
+        SetVulkanProbeFrame(frameID);
+#endif
         if (direct || (early ? gpu.GetDrawingSoftwareFrame(frame) : gpu.GetSoftwareFrame(frame)))
         {
             LatencyTrace::Mark("vk.frame", frameID);
+            if (direct)
+                rejectionReported = false;
+            else if (frameID)
+                reportPixelFallback(available);
             for (const auto& screen : current->screens)
             {
                 auto layer = screen.layer;
@@ -216,6 +219,18 @@ bool ScreenPanelVulkan::buildLayers(VulkanPresenter::BatchItem& item)
 
     item = {presenter.get(), current->width, current->height, layers.data(), layers.size(), VulkanPresenter::Result::Skipped};
     return true;
+}
+
+// The pixels only have the native resolution, so say so if a Vulkan renderer could have done better.
+void ScreenPanelVulkan::reportPixelFallback(bool rejected)
+{
+    if (rejected && !rejectionReported)
+    {
+        rejectionReported = true;
+        emuInstance->osdAddMessage(0xFFA0A0, "Vulkan image unavailable, using native resolution");
+    }
+    if (LatencyTrace::Enabled() && VulkanRendererLevel(emuInstance->getNDS()->GPU.GetRenderer()))
+        LatencyTrace::Mark(rejected ? "vk.source.rejected" : "vk.source.incomplete", mainWindow->getWindowID());
 }
 
 VulkanPresenter::Result ScreenPanelVulkan::presentFrame()

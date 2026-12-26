@@ -68,7 +68,24 @@
          <string>Vulkan compute 3D</string>
         </property>
         <property name="toolTip">
-         <string>Render DS 3D graphics at native resolution using experimental Vulkan compute shaders. Requires Vulkan 2D.</string>
+         <string>Render DS 3D graphics using experimental Vulkan compute shaders. Requires Vulkan 2D.</string>
+        </property>
+       </widget>
+      </item>
+      <item row="4" column="0">
+       <widget class="QLabel" name="lblVulkanResolution">
+        <property name="text">
+         <string>Internal 3D resolution:</string>
+        </property>
+        <property name="buddy">
+         <cstring>cbxVulkanResolution</cstring>
+        </property>
+       </widget>
+      </item>
+      <item row="4" column="1">
+       <widget class="QComboBox" name="cbxVulkanResolution">
+        <property name="toolTip">
+         <string>Increase internal Vulkan 3D resolution. Higher settings need more GPU memory and may fall back to a lower resolution.</string>
         </property>
        </widget>
       </item>
@@ -276,6 +293,7 @@
   <tabstop>cbVulkanFramePacing</tabstop>
   <tabstop>cbVulkan2D</tabstop>
   <tabstop>cbVulkan3D</tabstop>
+  <tabstop>cbxVulkanResolution</tabstop>
  </tabstops>
  <resources/>
  <connections>

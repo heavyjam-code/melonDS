@@ -55,6 +55,7 @@ DefaultList<int> DefaultInts =
     {"Screen.VSyncInterval", 1},
     {"3D.Renderer", renderer3D_Software},
     {"3D.GL.ScaleFactor", 1},
+    {"3D.Vulkan.ScaleFactor", 1},
 #ifdef JIT_ENABLED
     {"JIT.MaxBlockSize", 32},
 #endif
@@ -578,15 +579,33 @@ Table Table::GetWindowTable(int id)
     return window;
 }
 
+static constexpr int NormalizeVulkanScale(int64_t scale)
+{
+    switch (scale)
+    {
+        case 2: return 2;
+        case 4: return 4;
+        case 8: return 8;
+        default: return 1;
+    }
+}
+
 int Table::GetInt(const std::string& path)
 {
     toml::value& tval = ResolvePath(path);
     if (!tval.is_integer())
         tval = FindDefault(path, 0, DefaultInts);
 
-    int ret = (int)tval.as_integer();
-
     std::string rngkey = GetDefaultKey(PathPrefix+path);
+    if (rngkey == "3D.Vulkan.ScaleFactor")
+    {
+        const int scale = NormalizeVulkanScale(tval.as_integer());
+        if (scale != tval.as_integer())
+            tval = scale;
+        return scale;
+    }
+
+    int ret = (int)tval.as_integer();
     if (IntRanges.count(rngkey) != 0)
     {
         auto& range = IntRanges[rngkey];
@@ -635,6 +654,9 @@ double Table::GetDouble(const std::string& path)
 void Table::SetInt(const std::string& path, int val)
 {
     std::string rngkey = GetDefaultKey(PathPrefix+path);
+    if (rngkey == "3D.Vulkan.ScaleFactor")
+        val = NormalizeVulkanScale(val);
+
     if (IntRanges.count(rngkey) != 0)
     {
         auto& range = IntRanges[rngkey];

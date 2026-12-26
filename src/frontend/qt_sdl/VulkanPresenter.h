@@ -63,8 +63,9 @@ public:
         bool opaque;
 
         // If set, the contents are copied from this array layer of an image on the GPU, and
-        // pixels can be null. The layer has to be opaque and have the size of the image. If
-        // any of that is wrong, or the image belongs to another device, pixels is used instead.
+        // pixels can be null. The layer has to be opaque, with a width and height of 256x192
+        // no matter which scale the image has. If any of that is wrong, or accepts() returns
+        // false for the image, pixels is used instead.
         //
         // An opaque layer which has neither makes presenting return Failed, since the window
         // would be missing a screen otherwise. Other layers without pixels are ignored.
@@ -117,6 +118,15 @@ public:
     // another presentation path.
     bool valid() const;
 
+    // Whether this window can display the image. If not, present its contents as pixels.
+    //
+    // This is false if the image belongs to another device or is too large for this one, but
+    // also after there wasn't enough memory for a texture of its size. The frame where that
+    // happens is skipped. It only applies to this particular image and not to its successors,
+    // so changing the scale or the renderer is enough to try again. It says nothing about the
+    // state of the presenter itself, see valid() for that.
+    bool accepts(const VulkanFrameSource& source) const;
+
     // Checks whether the GPU is done with the previous frame, and reclaims what it used.
     // Meant to be called before sampling input, so that this work doesn't delay the frame
     // which depends on it. Never waits, and doesn't display anything.
@@ -150,11 +160,38 @@ public:
     // It's also the value of vk_gpu_source, for frames which were submitted with a copy from
     // Layer::source, and vk_gpu_source_done, once the GPU has finished such a frame. The latter
     // is recorded for the original frame, but only when the next one is prepared or presented.
+    // Each vk_gpu_source is followed by a vk_gpu_source_scale, with the scale as the value, and
+    // by a vk_gpu_copy.window<N> for each of the images which were copied. Its value is
+    // width * 1000000 + height of the texture, and the copy always covers all of that.
+    //
+    // vk_cpu_screen has the window as its value, and is recorded for submitted frames where an
+    // opaque layer came from pixels.
     void setTraceWindow(int window);
 
 private:
     struct Impl;
     std::unique_ptr<Impl> impl;
 };
+
+#ifdef MELONDS_VULKAN_PROBE
+// Only for tests, never define this in a release. Nothing above depends on it, so it's enough to
+// rebuild VulkanPresenter.cpp and ScreenPanelVulkan.cpp with it, and relink.
+//
+// Saves the textures which were copied from GPU images, after drawing the window with them.
+// These environment variables select what to save:
+//   MELONDS_VULKAN_PROBE         path prefix of the files
+//   MELONDS_VULKAN_PROBE_FRAMES  guest frames separated by commas, like 120,121,300
+//
+// Each window saves each of these frames once, at the first present which is submitted for it.
+// If all of them are skipped, there is no file. The names are
+//   <prefix>-w<window>-f<guest frame>-<top|bottom>-<width>x<height>.bmp
+// and the contents a 54 byte header, followed by BGRA8 pixels from top to bottom, without
+// padding. The value of vk_probe_detail in the trace is the number of native pixels which consist
+// of more than one color, so it's 0 for an image which was only enlarged. All of this stalls the
+// emulation thread, so timings of such a run are meaningless.
+//
+// This sets the guest frame for all presents after it, from GPU::GetPresentationFrameId().
+void SetVulkanProbeFrame(uint64_t guestFrame);
+#endif
 
 #endif // VULKANPRESENTER_H

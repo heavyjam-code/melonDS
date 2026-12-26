@@ -21,6 +21,7 @@
 #include "Vulkan2DState.h"
 
 layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint scale = 1u;
 layout(std430, set = 0, binding = 0) readonly buffer LineData
 {
     Scanline2D lines[VK2D_LINES];
@@ -29,7 +30,12 @@ layout(std430, set = 0, binding = 0) readonly buffer LineData
 };
 layout(set = 0, binding = 1, r32ui) writeonly uniform uimage2DArray screens;
 layout(std430, set = 0, binding = 2) readonly buffer Scene { uint scenePixels[]; };
-layout(std430, set = 0, binding = 3) writeonly buffer Capture { uint capturePixels[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer Results
+{
+    uint capturePixels[2 * VK2D_BANK_WORDS];
+    uint nativePixels[VK2D_LINES * 256];
+};
+layout(std430, set = 0, binding = 4) readonly buffer ScaledScene { uint scaledPixels[]; };
 
 #define L lines[gl_GlobalInvocationID.y]
 #define ENGINE (gl_GlobalInvocationID.y & 1u)
@@ -256,13 +262,19 @@ uvec3 effect(uint top, uint lower, uint mask)
     return min((a * eva + b * evb + 8u) >> 4, uvec3(63u));
 }
 
-uvec3 compose(uint x)
+// Keep both winning 2D layers even if the native 3D resolve is opaque.
+// A scaled edge may uncover either of them on individual samples. Fetching
+// tiles, sprites and window state only once keeps this work at DS resolution.
+struct Layers
 {
-    if ((L.enabled & 1u) == 0u)
-        return uvec3(ENGINE == 0u ? 0u : 63u);
-    if (L.forcedBlank != 0u)
-        return uvec3(63u);
+    uint top;
+    uint lower;
+    uint mask;
+    uint sceneSlot; // 0 = top, 1 = second, 2 = hidden
+};
 
+Layers gatherLayers(uint x)
+{
     uint obj = L.obj[x];
     uint mask = windowMask(x, obj);
     uint visible = L.layers & mask;
@@ -284,26 +296,21 @@ uvec3 compose(uint x)
     if (mode == 7u)
         visible &= 3u;
 
+    uint sceneKey = 256u;
+    if (use3D && (visible & 1u) != 0u)
+    {
+        sceneKey = (L.bgCnt[0] & 3u) * 8u + 1u;
+        visible &= ~1u;
+    }
     for (uint bg = 0u; bg < 4u; ++bg)
     {
         uint key = (L.bgCnt[bg] & 3u) * 8u + bg + 1u;
         if ((visible & (1u << bg)) == 0u || key >= secondKey)
             continue;
-        uint color;
-        if (bg == 0u && use3D)
-        {
-            color = sceneColor(x);
-            if ((color >> 24) == 0u)
-                continue;
-            color |= 0x40000000u;
-        }
-        else
-        {
-            uint texel = background(bg, x, mode);
-            if (texel == 0u)
-                continue;
-            color = expand555(texel) | (0x01000000u << bg);
-        }
+        uint texel = background(bg, x, mode);
+        if (texel == 0u)
+            continue;
+        uint color = expand555(texel) | (0x01000000u << bg);
         if (key < firstKey)
         {
             secondKey = firstKey;
@@ -317,7 +324,24 @@ uvec3 compose(uint x)
             lower = color;
         }
     }
-    return effect(top, lower, mask);
+    uint slot = sceneKey < firstKey ? 0u : sceneKey < secondKey ? 1u : 2u;
+    return Layers(top, lower, mask, slot);
+}
+
+uvec3 compose(Layers layers, uint scene)
+{
+    if ((scene >> 24) != 0u)
+    {
+        scene |= 0x40000000u;
+        if (layers.sceneSlot == 0u)
+        {
+            layers.lower = layers.top;
+            layers.top = scene;
+        }
+        else if (layers.sceneSlot == 1u)
+            layers.lower = scene;
+    }
+    return effect(layers.top, layers.lower, layers.mask);
 }
 
 // A direct-color texture applies 6 -> 5 -> 6 bit quantization to the
@@ -353,21 +377,10 @@ void mirrorCapture(uint x, uvec3 composite)
     }
 }
 
-void main()
+uint displayColor(uvec3 color, uint displayMode)
 {
-    uint x = gl_GlobalInvocationID.x;
-    uint displayMode = (L.display >> 16) & (ENGINE == 0u ? 3u : 1u);
-    uvec3 color = uvec3(63u);
     if (displayMode != 0u)
     {
-        if (displayMode == 1u)
-            color = compose(x);
-        else
-            color = rgb(expand555(halfword(L.source[x >> 1], x) & 0x7fffu));
-
-        if (L.capture != 0u)
-            mirrorCapture(x, color);
-
         uint factor = min(L.brightness & 31u, 16u);
         if ((L.brightness >> 14) == 1u)
             color += ((63u - color) * factor) >> 4;
@@ -377,6 +390,55 @@ void main()
     if ((L.enabled & 2u) == 0u)
         color = uvec3(0u);
     color = (color << 2) | (color >> 4);
-    uint bgra = 0xff000000u | (color.r << 16) | (color.g << 8) | color.b;
-    imageStore(screens, ivec3(x, L.row, L.screen), uvec4(bgra));
+    return 0xff000000u | (color.r << 16) | (color.g << 8) | color.b;
+}
+
+void main()
+{
+    uint x = gl_GlobalInvocationID.x;
+    uint displayMode = (L.display >> 16) & (ENGINE == 0u ? 3u : 1u);
+    uvec3 color = uvec3(63u);
+    Layers layers = Layers(0u, 0u, 0u, 2u);
+    uint nativeScene = 0u;
+    if (displayMode == 1u)
+    {
+        if ((L.enabled & 1u) == 0u)
+            color = uvec3(ENGINE == 0u ? 0u : 63u);
+        else if (L.forcedBlank == 0u)
+        {
+            layers = gatherLayers(x);
+            if (layers.sceneSlot < 2u)
+                nativeScene = sceneColor(x);
+            color = compose(layers, nativeScene);
+        }
+    }
+    else if (displayMode != 0u)
+        color = rgb(expand555(halfword(L.source[x >> 1], x) & 0x7fffu));
+
+    if (L.capture != 0u)
+        mirrorCapture(x, color);
+    uint native = displayColor(color, displayMode);
+    nativePixels[(L.screen * 192u + L.row) * 256u + x] = native;
+
+    // BG0's 9-bit horizontal offset is in whole DS pixels. Its off-screen
+    // half, abort, software fallback and pure 2D all replicate the native pixel.
+    uint sx = (x + L.scene) & 511u;
+    bool detailed = scale > 1u && layers.sceneSlot < 2u && sx < 256u &&
+        (L.scene & (VK2D_SCENE_DIRECT | VK2D_SCENE_ABORT)) == VK2D_SCENE_DIRECT &&
+        (L.enabled & 2u) != 0u;
+    uint origin = (L.vcount * 256u * scale + sx) * scale;
+    for (uint dy = 0u; dy < scale; ++dy)
+    {
+        for (uint dx = 0u; dx < scale; ++dx)
+        {
+            uint pixel = native;
+            if (detailed)
+            {
+                uint scene = scaledPixels[origin + dy * 256u * scale + dx];
+                if (scene != nativeScene)
+                    pixel = displayColor(compose(layers, scene), displayMode);
+            }
+            imageStore(screens, ivec3(x * scale + dx, L.row * scale + dy, L.screen), uvec4(pixel));
+        }
+    }
 }

@@ -44,6 +44,11 @@
 #include <string>
 #include <vector>
 
+#ifdef MELONDS_VULKAN_PROBE
+#include <filesystem>
+#include <fstream>
+#endif
+
 #include "VulkanDeviceView.h"
 #include "VulkanPresenter.h"
 
@@ -90,6 +95,10 @@ constexpr uint64_t kMaxPipelineCacheSize = 256 * 1024 * 1024;
 // labels have to be static.
 constexpr const char* kGpuTimeLabels[] =
     {"vk_gpu_ns.window0", "vk_gpu_ns.window1", "vk_gpu_ns.window2", "vk_gpu_ns.window3"};
+
+// The size of each texture copied from an image on the GPU, also by window.
+constexpr const char* kGpuCopyLabels[] =
+    {"vk_gpu_copy.window0", "vk_gpu_copy.window1", "vk_gpu_copy.window2", "vk_gpu_copy.window3"};
 
 #define VULKAN_INSTANCE_FUNCTIONS(X) \
     X(vkCreateDevice) \
@@ -1148,6 +1157,14 @@ struct VulkanPresenter::Impl
         int age = 0;
     };
 
+    struct HostBuffer
+    {
+        VkBuffer buffer = VK_NULL_HANDLE;
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        VkDeviceSize size = 0;
+        uint8_t* data = nullptr;
+    };
+
     // Everything used by one submission. There is only one of these, so that no more than one
     // frame can be queued up. It can be reused once the timeline semaphore has reached its value.
     struct FrameSlot
@@ -1160,11 +1177,7 @@ struct VulkanPresenter::Impl
         VkCommandBuffer commandBuffer = VK_NULL_HANDLE;
         VkSemaphore acquired = VK_NULL_HANDLE;
 
-        VkBuffer staging = VK_NULL_HANDLE;
-        VkDeviceMemory stagingMemory = VK_NULL_HANDLE;
-        VkDeviceSize stagingSize = 0;
-        uint8_t* stagingData = nullptr;
-
+        HostBuffer staging;
         std::vector<Texture> textures;
 
         // Keeps the images this copies from alive while it's in flight.
@@ -1209,6 +1222,7 @@ struct VulkanPresenter::Impl
     // One texture, and where its contents come from. Can be drawn by several layers.
     struct Upload
     {
+        // Of the texture. For an image, this is larger than the layer if it's scaled.
         uint32_t width, height;
         bool opaque;
         size_t texture;
@@ -1261,8 +1275,14 @@ struct VulkanPresenter::Impl
     uint32_t imageIndex = 0;
     size_t fenceIndex = 0;
 
+    // The image which there wasn't enough memory for. Doesn't keep it alive.
+    std::weak_ptr<const void> rejectedSource;
+
     // Identifies the window in the latency trace.
     int traceWindow = 0;
+
+    // Scale of the last image from the GPU, only for the log.
+    uint32_t loggedScale = 0;
 
     // Only used during submitFrame(), these are here to avoid allocating every frame.
     std::vector<Upload> uploads;
@@ -1297,8 +1317,10 @@ struct VulkanPresenter::Impl
 
     VkResult createTexture(uint32_t width, uint32_t height, Texture& texture);
     void destroyTexture(Texture& texture);
-    VkResult reserveStaging(VkDeviceSize size);
-    void destroyStaging();
+    bool destroyIdleTextures();
+    VkResult reserveBuffer(HostBuffer& buffer, VkDeviceSize size, VkBufferUsageFlags usage);
+    void destroyBuffer(HostBuffer& buffer);
+    bool accepts(const VulkanFrameSource& source) const;
     const VulkanFrameSource* usableSource(const Layer& layer) const;
     VkResult upload(const Layer* layers, size_t count, bool allowCreating);
 
@@ -1314,6 +1336,7 @@ struct VulkanPresenter::Impl
     // Does everything up to submitting the frame. After Ok, it has to be displayed with
     // queuePresents(). Only returns Deferred if hurry is set.
     Status submitFrame(const BatchItem& item, bool hurry);
+    void traceUploads(uint32_t scale, bool pixels);
     static void queuePresents(Device& d, BatchItem* const* items, size_t count);
     Status finishPresent(VkResult res);
 
@@ -1322,6 +1345,25 @@ struct VulkanPresenter::Impl
     void collectGarbage();
 
     static Result toResult(Status status);
+
+#ifdef MELONDS_VULKAN_PROBE
+    // A texture which is being read back, and its place in the buffer.
+    struct Probe
+    {
+        uint32_t width, height;
+        uint32_t sourceLayer;
+        VkDeviceSize offset;
+    };
+
+    // These belong to the frame slot. The frames are the ones which were saved already.
+    HostBuffer probeBuffer;
+    std::vector<Probe> probes;
+    uint64_t probeFrame = 0;
+    std::vector<uint64_t> probedFrames;
+
+    void recordProbes();
+    void saveProbes();
+#endif
 };
 
 bool VulkanPresenter::Impl::init()
@@ -1396,9 +1438,13 @@ bool VulkanPresenter::Impl::release(uint64_t timeout)
         if (!destroyRetiredSwapchains(timeout))
             return false;
 
+#ifdef MELONDS_VULKAN_PROBE
+        saveProbes();
+        destroyBuffer(probeBuffer);
+#endif
         for (Texture& texture : slot.textures)
             destroyTexture(texture);
-        destroyStaging();
+        destroyBuffer(slot.staging);
         d.vkDestroyQueryPool(d.device, slot.queryPool, nullptr);
         d.vkDestroySemaphore(d.device, slot.acquired, nullptr);
         d.vkDestroyCommandPool(d.device, slot.commandPool, nullptr);
@@ -1467,6 +1513,9 @@ VulkanPresenter::Impl::Status VulkanPresenter::Impl::retryAcquired(VkResult res,
         // The frame wasn't submitted, so nothing waits for the acquire either.
         abandonedAcquire = slot.acquired;
         slot.timeLabel = nullptr;
+#ifdef MELONDS_VULKAN_PROBE
+        probes.clear();
+#endif
     }
     swapchainInvalid = true;
     return retry(res, what);
@@ -1878,6 +1927,9 @@ VkResult VulkanPresenter::Impl::createTexture(uint32_t width, uint32_t height, T
     imageInfo.samples = VK_SAMPLE_COUNT_1_BIT;
     imageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
     imageInfo.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+#ifdef MELONDS_VULKAN_PROBE
+    imageInfo.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+#endif
     imageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     VkResult res = Created(d.vkCreateImage(d.device, &imageInfo, nullptr, &texture.image), texture.image);
@@ -1947,61 +1999,81 @@ void VulkanPresenter::Impl::destroyTexture(Texture& texture)
     texture = Texture();
 }
 
-VkResult VulkanPresenter::Impl::reserveStaging(VkDeviceSize size)
+// Frees all textures which the current frame hasn't asked for so far. They leave empty entries
+// behind, since uploads refer to textures by index. Returns whether there were any.
+bool VulkanPresenter::Impl::destroyIdleTextures()
 {
-    if (size <= slot.stagingSize)
+    bool found = false;
+    for (Texture& texture : slot.textures)
+    {
+        if (texture.age > 0 && texture.image)
+        {
+            destroyTexture(texture);
+            found = true;
+        }
+    }
+    return found;
+}
+
+VkResult VulkanPresenter::Impl::reserveBuffer(HostBuffer& buffer, VkDeviceSize size, VkBufferUsageFlags usage)
+{
+    if (size <= buffer.size)
         return VK_SUCCESS;
 
     Device& d = *device;
-    destroyStaging();
+    destroyBuffer(buffer);
 
     VkBufferCreateInfo info {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     info.size = std::max<VkDeviceSize>(size, 1024 * 1024);
-    info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    info.usage = usage;
     info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    VkResult res = Created(d.vkCreateBuffer(d.device, &info, nullptr, &slot.staging), slot.staging);
+    VkResult res = Created(d.vkCreateBuffer(d.device, &info, nullptr, &buffer.buffer), buffer.buffer);
     if (res != VK_SUCCESS)
         return res;
 
     VkMemoryRequirements requirements;
-    d.vkGetBufferMemoryRequirements(d.device, slot.staging, &requirements);
+    d.vkGetBufferMemoryRequirements(d.device, buffer.buffer, &requirements);
     res = d.allocateMemory(requirements,
-        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &slot.stagingMemory);
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &buffer.memory);
     if (res != VK_SUCCESS)
         return res;
-    res = d.vkBindBufferMemory(d.device, slot.staging, slot.stagingMemory, 0);
+    res = d.vkBindBufferMemory(d.device, buffer.buffer, buffer.memory, 0);
     if (res != VK_SUCCESS)
         return res;
 
     void* data;
-    res = d.vkMapMemory(d.device, slot.stagingMemory, 0, VK_WHOLE_SIZE, 0, &data);
+    res = d.vkMapMemory(d.device, buffer.memory, 0, VK_WHOLE_SIZE, 0, &data);
     if (res != VK_SUCCESS)
         return res;
 
-    slot.stagingData = static_cast<uint8_t*>(data);
-    slot.stagingSize = info.size;
+    buffer.data = static_cast<uint8_t*>(data);
+    buffer.size = info.size;
     return VK_SUCCESS;
 }
 
-void VulkanPresenter::Impl::destroyStaging()
+void VulkanPresenter::Impl::destroyBuffer(HostBuffer& buffer)
 {
     Device& d = *device;
-    d.vkDestroyBuffer(d.device, slot.staging, nullptr);
-    d.vkFreeMemory(d.device, slot.stagingMemory, nullptr); // also unmaps it
-    slot.staging = VK_NULL_HANDLE;
-    slot.stagingMemory = VK_NULL_HANDLE;
-    slot.stagingData = nullptr;
-    slot.stagingSize = 0;
+    d.vkDestroyBuffer(d.device, buffer.buffer, nullptr);
+    d.vkFreeMemory(d.device, buffer.memory, nullptr); // also unmaps it
+    buffer = HostBuffer();
+}
+
+bool VulkanPresenter::Impl::accepts(const VulkanFrameSource& source) const
+{
+    static_assert(VulkanFrameSource::Width >= VulkanFrameSource::Height);
+    return source.device == device->device && source.image && source.owner
+        && source.scale && source.scale <= device->maxTextureSize / VulkanFrameSource::Width
+        && source.owner != rejectedSource.lock();
 }
 
 // Returns the layer's source, or null if it can't be used and the pixels are needed instead.
 const VulkanFrameSource* VulkanPresenter::Impl::usableSource(const Layer& layer) const
 {
-    const VulkanFrameSource* source = layer.source;
-    bool usable = source && source->device == device->device && source->image && source->owner && layer.opaque
+    bool usable = layer.source && layer.opaque
         && layer.width == VulkanFrameSource::Width && layer.height == VulkanFrameSource::Height
-        && layer.sourceLayer < VulkanFrameSource::Layers;
-    return usable ? source : nullptr;
+        && layer.sourceLayer < VulkanFrameSource::Layers && accepts(*layer.source);
+    return usable ? layer.source : nullptr;
 }
 
 // Copies CPU-side layers to the staging buffer, and sets up uploads and draws. Returns
@@ -2022,13 +2094,16 @@ VkResult VulkanPresenter::Impl::upload(const Layer* layers, size_t count, bool a
             || layer.width > device->maxTextureSize || layer.height > device->maxTextureSize)
             continue;
 
+        const uint32_t width = layer.width * (source ? source->scale : 1);
+        const uint32_t height = layer.height * (source ? source->scale : 1);
+
         // Some layouts show the same screen twice.
         auto existing = std::find_if(uploads.begin(), uploads.end(), [&](const Upload& other)
         {
             bool same = source
                 ? other.source && other.source->image == source->image && other.sourceLayer == layer.sourceLayer
                 : !other.source && other.pixels == layer.pixels;
-            return same && other.width == layer.width && other.height == layer.height && other.opaque == layer.opaque;
+            return same && other.width == width && other.height == height && other.opaque == layer.opaque;
         });
         if (existing != uploads.end())
         {
@@ -2039,7 +2114,7 @@ VkResult VulkanPresenter::Impl::upload(const Layer* layers, size_t count, bool a
         // An age of 0 means that it's already taken by another layer of this frame.
         size_t index = 0;
         while (index < slot.textures.size() && (slot.textures[index].age == 0
-            || slot.textures[index].width != layer.width || slot.textures[index].height != layer.height))
+            || slot.textures[index].width != width || slot.textures[index].height != height))
             index++;
 
         if (index == slot.textures.size())
@@ -2048,25 +2123,38 @@ VkResult VulkanPresenter::Impl::upload(const Layer* layers, size_t count, bool a
                 return VK_NOT_READY;
 
             Texture texture;
-            VkResult res = createTexture(layer.width, layer.height, texture);
+            VkResult res = createTexture(width, height, texture);
+            if (IsOutOfMemory(res) && destroyIdleTextures())
+            {
+                // This includes the old ones if the scale has just changed.
+                destroyTexture(texture);
+                res = createTexture(width, height, texture);
+            }
             if (res != VK_SUCCESS)
             {
                 destroyTexture(texture);
+                if (source && source->scale > 1 && res != VK_ERROR_DEVICE_LOST)
+                {
+                    // Don't fail over and over again. Native pixels need a lot less.
+                    rejectedSource = source->owner;
+                    Log(LogLevel::Warn, "Vulkan: window %d can't display images of %ux%u\n",
+                        traceWindow, width, height);
+                }
                 return res;
             }
             slot.textures.push_back(texture);
         }
         slot.textures[index].age = 0;
 
-        uploads.push_back({layer.width, layer.height, layer.opaque, index, source, layer.sourceLayer, layer.pixels, size});
+        uploads.push_back({width, height, layer.opaque, index, source, layer.sourceLayer, layer.pixels, size});
         draws.push_back({&layer, index});
         if (!source)
-            size += VkDeviceSize(layer.width) * layer.height * 4;
+            size += VkDeviceSize(width) * height * 4;
     }
 
-    if (!allowCreating && size > slot.stagingSize)
+    if (!allowCreating && size > slot.staging.size)
         return VK_NOT_READY;
-    VkResult res = reserveStaging(size);
+    VkResult res = reserveBuffer(slot.staging, size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
     if (res != VK_SUCCESS)
         return res;
 
@@ -2076,7 +2164,7 @@ VkResult VulkanPresenter::Impl::upload(const Layer* layers, size_t count, bool a
             continue;
 
         size_t pixels = size_t(upload.width) * upload.height;
-        uint8_t* dst = slot.stagingData + upload.offset;
+        uint8_t* dst = slot.staging.data + upload.offset;
         if (upload.opaque)
             memcpy(dst, upload.pixels, pixels * 4);
         else
@@ -2204,7 +2292,7 @@ VkResult VulkanPresenter::Impl::record(const SwapchainImage& target)
         region.bufferOffset = upload.offset;
         region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         region.imageExtent = {upload.width, upload.height, 1};
-        d.vkCmdCopyBufferToImage(cmd, slot.staging, slot.textures[upload.texture].image,
+        d.vkCmdCopyBufferToImage(cmd, slot.staging.buffer, slot.textures[upload.texture].image,
             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
     }
 
@@ -2283,6 +2371,9 @@ VkResult VulkanPresenter::Impl::record(const SwapchainImage& target)
 
     if (slot.timeLabel)
         d.vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, slot.queryPool, 1);
+#ifdef MELONDS_VULKAN_PROBE
+    recordProbes();
+#endif
     return d.vkEndCommandBuffer(cmd);
 }
 
@@ -2326,6 +2417,9 @@ VulkanPresenter::Impl::Status VulkanPresenter::Impl::reclaimFrame()
         LatencyTrace::Mark("vk_gpu_source_done", LatencyTrace::Detail::Context.Instance, slot.traceFrame, traceWindow);
     slot.sources.clear();
     readTiming();
+#ifdef MELONDS_VULKAN_PROBE
+    saveProbes();
+#endif
 
     for (size_t i = slot.textures.size(); i-- > 0;)
     {
@@ -2367,8 +2461,8 @@ VulkanPresenter::Impl::Status VulkanPresenter::Impl::submitFrame(const BatchItem
         if ((layer.opaque || layer.source) && !layer.pixels && !usableSource(layer))
         {
             Log(LogLevel::Error, "Vulkan: layer %d has no pixels and %s\n", int(i),
-                !layer.source ? "no GPU image" : layer.source->device != device->device
-                    ? "its GPU image belongs to another device" : "its GPU image is not usable");
+                !layer.source ? "no GPU image" : accepts(*layer.source)
+                    ? "doesn't fit its GPU image" : "its GPU image is not usable");
             ok = false;
             return Status::Failed;
         }
@@ -2479,14 +2573,48 @@ VulkanPresenter::Impl::Status VulkanPresenter::Impl::submitFrame(const BatchItem
 
     slot.inFlight = true;
     slot.value = ++lastValue;
+    uint32_t scale = 0;
+    bool pixels = false;
     for (const Upload& upload : uploads)
     {
-        if (upload.source)
-            slot.sources.push_back(upload.source->owner);
+        if (!upload.source)
+        {
+            pixels |= upload.opaque;
+            continue;
+        }
+        slot.sources.push_back(upload.source->owner);
+        scale = upload.width / VulkanFrameSource::Width;
     }
-    if (!slot.sources.empty())
-        LatencyTrace::Mark("vk_gpu_source", traceWindow);
+
+    if (scale && scale != loggedScale)
+    {
+        loggedScale = scale;
+        Log(LogLevel::Info, "Vulkan: window %d displays %ux%u images from the GPU\n", traceWindow,
+            VulkanFrameSource::Width * scale, VulkanFrameSource::Height * scale);
+    }
+    if (LatencyTrace::Enabled())
+        traceUploads(scale, pixels);
     return Status::Ok;
+}
+
+void VulkanPresenter::Impl::traceUploads(uint32_t scale, bool pixels)
+{
+    if (pixels)
+        LatencyTrace::Mark("vk_cpu_screen", traceWindow);
+    if (!scale)
+        return;
+
+    LatencyTrace::Mark("vk_gpu_source", traceWindow);
+    LatencyTrace::Mark("vk_gpu_source_scale", scale);
+    if (size_t(traceWindow) >= std::size(kGpuCopyLabels))
+        return;
+    for (const Upload& upload : uploads)
+    {
+        // This is what the texture was created with, and not what was asked for.
+        const Texture& texture = slot.textures[upload.texture];
+        if (upload.source)
+            LatencyTrace::Mark(kGpuCopyLabels[traceWindow], int64_t(texture.width) * 1'000'000 + texture.height);
+    }
 }
 
 // Displays the submitted frames of all these windows with a single operation.
@@ -2680,6 +2808,11 @@ bool VulkanPresenter::valid() const
     return impl && impl->ok && !impl->device->lost;
 }
 
+bool VulkanPresenter::accepts(const VulkanFrameSource& source) const
+{
+    return impl && impl->device && impl->accepts(source);
+}
+
 VulkanPresenter::Result VulkanPresenter::prepareFrame()
 {
     return valid() ? Impl::toResult(impl->prepareFrame()) : Result::Failed;
@@ -2759,6 +2892,194 @@ void VulkanPresenter::setTraceWindow(int window)
     if (impl)
         impl->traceWindow = window;
 }
+
+#ifdef MELONDS_VULKAN_PROBE
+namespace
+{
+
+struct ProbeSettings
+{
+    std::filesystem::path prefix;
+    std::vector<uint64_t> frames;
+
+    ProbeSettings()
+    {
+        const wchar_t* path = _wgetenv(L"MELONDS_VULKAN_PROBE");
+        const char* list = getenv("MELONDS_VULKAN_PROBE_FRAMES");
+        if (!path || !*path || !list)
+            return;
+
+        prefix = path;
+        while (*list)
+        {
+            char* end;
+            uint64_t frame = strtoull(list, &end, 10);
+            if (end != list)
+                frames.push_back(frame);
+            list = *end ? end + 1 : end;
+        }
+        Log(LogLevel::Warn, "Vulkan: test build, saving the screen textures of %d guest frames\n", int(frames.size()));
+    }
+};
+
+const ProbeSettings& GetProbeSettings()
+{
+    static const ProbeSettings settings;
+    return settings;
+}
+
+// Presents of an instance are always made by the thread which has set this.
+thread_local uint64_t currentProbeFrame = 0;
+
+}
+
+void SetVulkanProbeFrame(uint64_t guestFrame)
+{
+    currentProbeFrame = guestFrame;
+}
+
+// Called at the end of the command buffer. If this fails, the frame isn't saved.
+void VulkanPresenter::Impl::recordProbes()
+{
+    Device& d = *device;
+    probes.clear();
+    probeFrame = currentProbeFrame;
+
+    const std::vector<uint64_t>& wanted = GetProbeSettings().frames;
+    if (std::find(wanted.begin(), wanted.end(), probeFrame) == wanted.end()
+        || std::find(probedFrames.begin(), probedFrames.end(), probeFrame) != probedFrames.end())
+        return;
+
+    VkDeviceSize size = 0;
+    for (const Upload& upload : uploads)
+    {
+        if (upload.source)
+            size += VkDeviceSize(upload.width) * upload.height * 4;
+    }
+    if (!size)
+        return;
+
+    auto vkCmdCopyImageToBuffer = reinterpret_cast<PFN_vkCmdCopyImageToBuffer>(
+        d.vkGetDeviceProcAddr(d.device, "vkCmdCopyImageToBuffer"));
+    if (!vkCmdCopyImageToBuffer || reserveBuffer(probeBuffer, size, VK_BUFFER_USAGE_TRANSFER_DST_BIT) != VK_SUCCESS)
+    {
+        Log(LogLevel::Error, "Vulkan: guest frame %llu can't be read back\n", static_cast<unsigned long long>(probeFrame));
+        return;
+    }
+
+    size = 0;
+    for (const Upload& upload : uploads)
+    {
+        if (!upload.source)
+            continue;
+        const Texture& texture = slot.textures[upload.texture];
+
+        // The next use of the texture discards its contents, so it can stay in this layout.
+        VkImageMemoryBarrier2 barrier {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+        barrier.srcStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+        barrier.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+        barrier.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+        barrier.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barrier.image = texture.image;
+        barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        VkDependencyInfo dependency {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        dependency.imageMemoryBarrierCount = 1;
+        dependency.pImageMemoryBarriers = &barrier;
+        d.vkCmdPipelineBarrier2(slot.commandBuffer, &dependency);
+
+        VkBufferImageCopy region {};
+        region.bufferOffset = size;
+        region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        region.imageExtent = {texture.width, texture.height, 1};
+        vkCmdCopyImageToBuffer(slot.commandBuffer, texture.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            probeBuffer.buffer, 1, &region);
+
+        probes.push_back({texture.width, texture.height, upload.sourceLayer, size});
+        size += VkDeviceSize(texture.width) * texture.height * 4;
+    }
+
+    VkMemoryBarrier2 barrier {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+    barrier.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+    barrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    barrier.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+    barrier.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+    VkDependencyInfo dependency {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    dependency.memoryBarrierCount = 1;
+    dependency.pMemoryBarriers = &barrier;
+    d.vkCmdPipelineBarrier2(slot.commandBuffer, &dependency);
+}
+
+// Called once the GPU is done with the frame slot.
+void VulkanPresenter::Impl::saveProbes()
+{
+    if (probes.empty() || device->lost)
+        return;
+    probedFrames.push_back(probeFrame);
+
+#pragma pack(push, 1)
+    struct Header
+    {
+        BITMAPFILEHEADER file;
+        BITMAPINFOHEADER info;
+    };
+#pragma pack(pop)
+    static_assert(sizeof(Header) == 54);
+
+    std::vector<uint32_t> pixels;
+    for (const Probe& probe : probes)
+    {
+        // The memory might not be cached, so only read it once.
+        pixels.resize(size_t(probe.width) * probe.height);
+        memcpy(pixels.data(), probeBuffer.data + probe.offset, pixels.size() * 4);
+
+        const uint32_t scale = probe.width / VulkanFrameSource::Width;
+        int detail = 0;
+        for (uint32_t y = 0; y < probe.height; y += scale)
+        {
+            for (uint32_t x = 0; x < probe.width; x += scale)
+            {
+                const uint32_t* cell = &pixels[size_t(y) * probe.width + x];
+                bool same = true;
+                for (uint32_t i = 0; i < scale * scale && same; i++)
+                    same = !((cell[size_t(i / scale) * probe.width + i % scale] ^ cell[0]) & 0xFFFFFF);
+                detail += !same;
+            }
+        }
+        LatencyTrace::Mark("vk_probe_detail", LatencyTrace::Detail::Context.Instance, slot.traceFrame, detail);
+
+        const char* screen = probe.sourceLayer ? "bottom" : "top";
+        std::filesystem::path path = GetProbeSettings().prefix;
+        path += "-w" + std::to_string(traceWindow) + "-f" + std::to_string(probeFrame) + "-" + screen + "-"
+            + std::to_string(probe.width) + "x" + std::to_string(probe.height) + ".bmp";
+
+        Header header {};
+        header.file.bfType = 0x4D42; // BM
+        header.file.bfOffBits = sizeof(header);
+        header.file.bfSize = DWORD(sizeof(header) + pixels.size() * 4);
+        header.info.biSize = sizeof(header.info);
+        header.info.biWidth = LONG(probe.width);
+        header.info.biHeight = -LONG(probe.height); // from top to bottom
+        header.info.biPlanes = 1;
+        header.info.biBitCount = 32;
+        header.info.biCompression = BI_RGB;
+        std::ofstream file(path, std::ios::binary);
+        file.write(reinterpret_cast<const char*>(&header), sizeof(header));
+        file.write(reinterpret_cast<const char*>(pixels.data()), std::streamsize(pixels.size() * 4));
+        file.close();
+
+        Log(file ? LogLevel::Info : LogLevel::Error,
+            "Vulkan: probe of window %d, guest frame %llu, %s screen, %ux%u: %d of %u native pixels have more detail, hash %016llx%s\n",
+            traceWindow, static_cast<unsigned long long>(probeFrame), screen, probe.width, probe.height, detail,
+            VulkanFrameSource::Width * VulkanFrameSource::Height,
+            static_cast<unsigned long long>(XXH3_64bits(pixels.data(), pixels.size() * 4)),
+            file ? "" : ", but it couldn't be saved");
+    }
+    probes.clear();
+}
+#endif
 
 bool GetVulkanDeviceView(const std::shared_ptr<VulkanPresenter::Device>& device, VulkanDeviceView& view)
 {

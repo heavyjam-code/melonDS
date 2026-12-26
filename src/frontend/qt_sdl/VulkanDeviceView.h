@@ -67,7 +67,8 @@ struct VulkanDeviceView
 // instead of CPU-side pixels. The presenter copies from it on the queue and never writes to it.
 //
 // Format: VK_FORMAT_R32_UINT with one packed 0xAARRGGBB value per pixel, using mip level 0. The
-// size is given below. It needs VK_IMAGE_USAGE_TRANSFER_SRC_BIT and VK_SHARING_MODE_EXCLUSIVE.
+// size is exactly Width * scale by Height * scale, with the top screen in array layer 0 and the
+// bottom one in layer 1. It needs VK_IMAGE_USAGE_TRANSFER_SRC_BIT and VK_SHARING_MODE_EXCLUSIVE.
 //
 // Synchronization: whatever writes the image has to be submitted to the queue before the frame
 // is presented, but doesn't have to be finished. It has to end with a barrier which makes the
@@ -81,8 +82,11 @@ struct VulkanDeviceView
 // The last reference can go away on any thread which is allowed to call the presenter, but
 // always before the device is destroyed. Owner itself must not hold a reference to the device
 // (neither VulkanPresenter::Device nor VulkanDeviceView), or it might never be destroyed.
+// Changing the scale takes a new image with its own owner, since the old one can still be in use.
+// Presenters also rely on that to notice when an image which they ran out of memory for is gone.
 struct VulkanFrameSource
 {
+    // The size at a scale of 1
     static constexpr uint32_t Width = 256;
     static constexpr uint32_t Height = 192;
     static constexpr uint32_t Layers = 2;
@@ -92,6 +96,11 @@ struct VulkanFrameSource
 
     // Destroys the image and its memory along with the last reference.
     std::shared_ptr<const void> owner;
+
+    // The resolution which the image was created with, as a multiple of the native one: 1, 2, 4
+    // or 8. This has to be the actual one, even if a higher one was asked for. It doesn't
+    // affect where anything is drawn. See VulkanPresenter::accepts() for what can be displayed.
+    uint32_t scale = 1;
 };
 
 // Returns false and leaves view as it is if there is no device, it was lost, or it doesn't

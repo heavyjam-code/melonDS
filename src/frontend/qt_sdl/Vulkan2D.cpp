@@ -31,6 +31,9 @@
 #include <array>
 #include <cassert>
 #include <cstring>
+#include <iterator>
+#include <new>
+#include <optional>
 #include <utility>
 
 namespace melonDS
@@ -44,6 +47,10 @@ constexpr u32 PageBytes = VRAMDirtyGranularity;
 constexpr u32 PoolBytes = 8 * 1024 * 1024;
 constexpr u32 BankBytes = VK2D_BANK_WORDS * sizeof(u32);
 constexpr u32 InputBytes = VK2D_LINES * sizeof(Scanline2D) + BankBytes + PoolBytes;
+// The texture mirror expands each 16-bit capture pixel to 32 bits. Two
+// native screen planes follow it in the same device-local storage buffer.
+constexpr u32 MirrorBytes = 2 * BankBytes;
+constexpr u32 ResultBytes = MirrorBytes + 2 * PlaneBytes;
 static_assert(PageBytes == VK2D_PAGE_BYTES);
 static_assert(VK2D_LINES == 2 * Height);
 
@@ -58,7 +65,7 @@ static_assert(VK2D_LINES == 2 * Height);
     X(CreateComputePipelines) X(DestroyPipeline) X(CreateCommandPool) X(DestroyCommandPool) \
     X(AllocateCommandBuffers) X(ResetCommandPool) X(BeginCommandBuffer) X(EndCommandBuffer) \
     X(CmdPipelineBarrier) X(CmdBindPipeline) X(CmdBindDescriptorSets) X(CmdDispatch) \
-    X(CmdCopyImageToBuffer) X(CreateFence) X(DestroyFence) X(ResetFences) X(WaitForFences) X(QueueSubmit)
+    X(CmdCopyBuffer) X(CreateFence) X(DestroyFence) X(ResetFences) X(WaitForFences) X(QueueSubmit)
 
 struct HostBuffer
 {
@@ -67,6 +74,16 @@ struct HostBuffer
     void* data = nullptr;
     bool coherent = false;
 };
+
+// A failed create/map call can leave its output undefined. Only keep valid
+// handles for cleanup when a partial initialization retries at a lower scale.
+template<typename T>
+bool Created(VkResult result, T& handle)
+{
+    if (result != VK_SUCCESS)
+        handle = {};
+    return result == VK_SUCCESS;
+}
 
 // A window may still be copying the last image when the renderer changes.
 // The presenter retires this token before destroying its device. Holding the
@@ -86,7 +103,7 @@ struct ScreenImage
     }
 };
 
-// A single fence retires exactly this batch, including its image-to-host copy.
+// A single fence retires exactly this batch, including its native readback.
 // All resources are allocated at startup. Partial initialization is destructible.
 class Compositor
 {
@@ -96,14 +113,15 @@ public:
     Compositor(const Compositor&) = delete;
     Compositor& operator=(const Compositor&) = delete;
 
-    bool Init();
-    bool Dispatch(u32 first, u32 rows, const VkDescriptorBufferInfo& scene);
+    bool Init(u32 scale);
+    bool Dispatch(u32 first, u32 rows, const VkDescriptorBufferInfo& scene,
+                  const VkDescriptorBufferInfo& scaledScene);
     bool Finish();
-    VulkanFrameSource FrameSource() const { return {device, screens, imageOwner}; }
+    VulkanFrameSource FrameSource() const { return {device, screens, imageOwner, screenScale}; }
     Scanline2D* Lines() const { return static_cast<Scanline2D*>(input.data); }
     u8* OriginalBank() const { return reinterpret_cast<u8*>(Lines() + VK2D_LINES); }
     u8* Pages() const { return OriginalBank() + BankBytes; }
-    VkBuffer CaptureBuffer() const { return captureBuffer; }
+    VkBuffer CaptureBuffer() const { return results; }
     const u32* Plane(u32 index) const { return static_cast<const u32*>(output.data) + index * Width * Height; }
 
 private:
@@ -112,12 +130,13 @@ private:
     bool CreateScreens();
     bool CreatePipeline();
 
-    VulkanDeviceView view;
+    const VulkanDeviceView& view;
     VkDevice device;
     VkPhysicalDeviceMemoryProperties memoryProperties {};
     HostBuffer input, output;
-    VkBuffer captureBuffer = VK_NULL_HANDLE;
-    VkDeviceMemory captureMemory = VK_NULL_HANDLE;
+    VkBuffer results = VK_NULL_HANDLE;
+    VkDeviceMemory resultMemory = VK_NULL_HANDLE;
+    u32 screenScale = 1;
     VkImage screens = VK_NULL_HANDLE;
     std::shared_ptr<ScreenImage> imageOwner;
     VkImageView screenView = VK_NULL_HANDLE;
@@ -148,8 +167,8 @@ Compositor::~Compositor()
     if (setLayout) DestroyDescriptorSetLayout(device, setLayout, nullptr);
     if (screenView) DestroyImageView(device, screenView, nullptr);
     imageOwner.reset();
-    if (captureBuffer) DestroyBuffer(device, captureBuffer, nullptr);
-    if (captureMemory) FreeMemory(device, captureMemory, nullptr);
+    if (results) DestroyBuffer(device, results, nullptr);
+    if (resultMemory) FreeMemory(device, resultMemory, nullptr);
     for (HostBuffer* host : {&input, &output})
     {
         if (host->data) UnmapMemory(device, host->memory);
@@ -177,7 +196,7 @@ bool Compositor::Allocate(const VkMemoryRequirements& req, VkDeviceMemory& memor
             VkMemoryAllocateInfo info {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
             info.allocationSize = req.size;
             info.memoryTypeIndex = i;
-            if (AllocateMemory(device, &info, nullptr, &memory) == VK_SUCCESS)
+            if (Created(AllocateMemory(device, &info, nullptr, &memory), memory))
             {
                 if (host)
                     host->coherent = (flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
@@ -193,13 +212,13 @@ bool Compositor::CreateHostBuffer(HostBuffer& host, VkDeviceSize bytes, VkBuffer
     VkBufferCreateInfo info {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     info.size = bytes;
     info.usage = usage;
-    if (CreateBuffer(device, &info, nullptr, &host.buffer) != VK_SUCCESS)
+    if (!Created(CreateBuffer(device, &info, nullptr, &host.buffer), host.buffer))
         return false;
     VkMemoryRequirements req {};
     GetBufferMemoryRequirements(device, host.buffer, &req);
     return Allocate(req, host.memory, &host) &&
            BindBufferMemory(device, host.buffer, host.memory, 0) == VK_SUCCESS &&
-           MapMemory(device, host.memory, 0, VK_WHOLE_SIZE, 0, &host.data) == VK_SUCCESS;
+           Created(MapMemory(device, host.memory, 0, VK_WHOLE_SIZE, 0, &host.data), host.data);
 }
 
 bool Compositor::CreateScreens()
@@ -211,7 +230,7 @@ bool Compositor::CreateScreens()
     VkImageCreateInfo info {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     info.imageType = VK_IMAGE_TYPE_2D;
     info.format = VK_FORMAT_R32_UINT;
-    info.extent = {Width, Height, 1};
+    info.extent = {Width * screenScale, Height * screenScale, 1};
     info.mipLevels = 1;
     info.arrayLayers = 2;
     info.samples = VK_SAMPLE_COUNT_1_BIT;
@@ -231,7 +250,7 @@ bool Compositor::CreateScreens()
     imageView.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
     imageView.format = info.format;
     imageView.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 2};
-    return CreateImageView(device, &imageView, nullptr, &screenView) == VK_SUCCESS;
+    return Created(CreateImageView(device, &imageView, nullptr, &screenView), screenView);
 }
 
 bool Compositor::CreatePipeline()
@@ -241,22 +260,23 @@ bool Compositor::CreatePipeline()
         {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {4, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
     };
     VkDescriptorSetLayoutCreateInfo layout {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    layout.bindingCount = 4;
+    layout.bindingCount = std::size(bindings);
     layout.pBindings = bindings;
-    if (CreateDescriptorSetLayout(device, &layout, nullptr, &setLayout) != VK_SUCCESS)
+    if (!Created(CreateDescriptorSetLayout(device, &layout, nullptr, &setLayout), setLayout))
         return false;
 
     VkDescriptorPoolSize types[] = {
-        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 3},
+        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4},
         {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1},
     };
     VkDescriptorPoolCreateInfo pool {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     pool.maxSets = 1;
     pool.poolSizeCount = 2;
     pool.pPoolSizes = types;
-    if (CreateDescriptorPool(device, &pool, nullptr, &descriptorPool) != VK_SUCCESS)
+    if (!Created(CreateDescriptorPool(device, &pool, nullptr, &descriptorPool), descriptorPool))
         return false;
 
     VkDescriptorSetAllocateInfo alloc {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
@@ -267,10 +287,10 @@ bool Compositor::CreatePipeline()
         return false;
 
     VkDescriptorBufferInfo data {input.buffer, 0, InputBytes};
-    VkDescriptorBufferInfo capture {captureBuffer, 0, 2 * BankBytes};
+    VkDescriptorBufferInfo resultData {results, 0, ResultBytes};
     VkDescriptorImageInfo image {VK_NULL_HANDLE, screenView, VK_IMAGE_LAYOUT_GENERAL};
-    VkWriteDescriptorSet writes[4] {};
-    for (u32 i = 0; i < 4; ++i)
+    VkWriteDescriptorSet writes[std::size(bindings)] {};
+    for (u32 i = 0; i < std::size(writes); ++i)
     {
         writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         writes[i].dstSet = set;
@@ -281,13 +301,14 @@ bool Compositor::CreatePipeline()
     writes[0].pBufferInfo = &data;
     writes[1].pImageInfo = &image;
     writes[2].pBufferInfo = &data; // valid unused binding with software 3D
-    writes[3].pBufferInfo = &capture;
-    UpdateDescriptorSets(device, 4, writes, 0, nullptr);
+    writes[3].pBufferInfo = &resultData;
+    writes[4].pBufferInfo = &data;
+    UpdateDescriptorSets(device, std::size(writes), writes, 0, nullptr);
 
     VkPipelineLayoutCreateInfo pipelineInfo {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     pipelineInfo.setLayoutCount = 1;
     pipelineInfo.pSetLayouts = &setLayout;
-    if (CreatePipelineLayout(device, &pipelineInfo, nullptr, &pipelineLayout) != VK_SUCCESS)
+    if (!Created(CreatePipelineLayout(device, &pipelineInfo, nullptr, &pipelineLayout), pipelineLayout))
         return false;
     VkShaderModuleCreateInfo shader {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
     shader.codeSize = sizeof(kVulkan2DComp);
@@ -300,14 +321,18 @@ bool Compositor::CreatePipeline()
     compute.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
     compute.stage.module = module;
     compute.stage.pName = "main";
+    const VkSpecializationMapEntry entry {0, 0, sizeof(screenScale)};
+    const VkSpecializationInfo specialization {1, &entry, sizeof(screenScale), &screenScale};
+    compute.stage.pSpecializationInfo = &specialization;
     compute.layout = pipelineLayout;
     auto result = CreateComputePipelines(device, view.pipelineCache, 1, &compute, nullptr, &pipeline);
     DestroyShaderModule(device, module, nullptr);
     return result == VK_SUCCESS;
 }
 
-bool Compositor::Init()
+bool Compositor::Init(u32 scale)
 {
+    screenScale = scale;
 #define VK2D_LOAD(name) \
     name = reinterpret_cast<PFN_vk##name>(view.getDeviceProcAddr(device, "vk" #name)); \
     if (!name) return false;
@@ -330,26 +355,27 @@ bool Compositor::Init()
     getFormat(view.physicalDevice, VK_FORMAT_R32_UINT, &format);
     constexpr VkFormatFeatureFlags required = VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT;
     if ((format.optimalTilingFeatures & required) != required ||
+        properties.limits.maxImageDimension2D < Width * screenScale ||
         properties.limits.maxStorageBufferRange < InputBytes)
         return false;
 
-    VkBufferCreateInfo capture {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-    capture.size = 2 * BankBytes;
-    capture.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
-    if (CreateBuffer(device, &capture, nullptr, &captureBuffer) != VK_SUCCESS)
+    VkBufferCreateInfo result {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    result.size = ResultBytes;
+    result.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    if (!Created(CreateBuffer(device, &result, nullptr, &results), results))
         return false;
     VkMemoryRequirements req {};
-    GetBufferMemoryRequirements(device, captureBuffer, &req);
-    if (!Allocate(req, captureMemory, nullptr) ||
-        BindBufferMemory(device, captureBuffer, captureMemory, 0) != VK_SUCCESS ||
+    GetBufferMemoryRequirements(device, results, &req);
+    if (!Allocate(req, resultMemory, nullptr) ||
+        BindBufferMemory(device, results, resultMemory, 0) != VK_SUCCESS ||
         !CreateHostBuffer(input, InputBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) ||
-        !CreateHostBuffer(output, 2 * PlaneBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT) ||
+        !CreateHostBuffer(output, 2 * PlaneBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT) ||
         !CreateScreens() || !CreatePipeline())
         return false;
 
     VkCommandPoolCreateInfo pool {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
     pool.queueFamilyIndex = view.queueFamily;
-    if (CreateCommandPool(device, &pool, nullptr, &commandPool) != VK_SUCCESS)
+    if (!Created(CreateCommandPool(device, &pool, nullptr, &commandPool), commandPool))
         return false;
     VkCommandBufferAllocateInfo alloc {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
     alloc.commandPool = commandPool;
@@ -357,10 +383,11 @@ bool Compositor::Init()
     alloc.commandBufferCount = 1;
     VkFenceCreateInfo fenceInfo {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     return AllocateCommandBuffers(device, &alloc, &cmd) == VK_SUCCESS &&
-           CreateFence(device, &fenceInfo, nullptr, &fence) == VK_SUCCESS;
+           Created(CreateFence(device, &fenceInfo, nullptr, &fence), fence);
 }
 
-bool Compositor::Dispatch(u32 first, u32 rows, const VkDescriptorBufferInfo& scene)
+bool Compositor::Dispatch(u32 first, u32 rows, const VkDescriptorBufferInfo& scene,
+                          const VkDescriptorBufferInfo& scaledScene)
 {
     assert(!submitted && rows > 0 && first + rows <= Height);
     VkMappedMemoryRange range {VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
@@ -370,13 +397,19 @@ bool Compositor::Dispatch(u32 first, u32 rows, const VkDescriptorBufferInfo& sce
         return false;
 
     const VkDescriptorBufferInfo fallback {input.buffer, 0, PlaneBytes};
-    VkWriteDescriptorSet write {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-    write.dstSet = set;
-    write.dstBinding = 2;
-    write.descriptorCount = 1;
-    write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    write.pBufferInfo = scene.buffer ? &scene : &fallback;
-    UpdateDescriptorSets(device, 1, &write, 0, nullptr);
+    VkWriteDescriptorSet writes[2] {};
+    for (auto& write : writes)
+    {
+        write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        write.dstSet = set;
+        write.descriptorCount = 1;
+        write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    }
+    writes[0].dstBinding = 2;
+    writes[0].pBufferInfo = scene.buffer ? &scene : &fallback;
+    writes[1].dstBinding = 4;
+    writes[1].pBufferInfo = scene.buffer ? &scaledScene : &fallback;
+    UpdateDescriptorSets(device, std::size(writes), writes, 0, nullptr);
 
     VkCommandBufferBeginInfo begin {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -408,15 +441,20 @@ bool Compositor::Dispatch(u32 first, u32 rows, const VkDescriptorBufferInfo& sce
     barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
     barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
     barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    VkMemoryBarrier readback {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    readback.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    readback.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
     CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                       0, 0, nullptr, 0, nullptr, 1, &barrier);
-    VkBufferImageCopy copy {};
-    copy.bufferOffset = first * Width * sizeof(u32);
-    copy.bufferImageHeight = Height;
-    copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 2};
-    copy.imageOffset.y = static_cast<int32_t>(first);
-    copy.imageExtent = {Width, rows, 1};
-    CmdCopyImageToBuffer(cmd, screens, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, output.buffer, 1, &copy);
+                       0, 1, &readback, 0, nullptr, 1, &barrier);
+    // Native output is composed from the 3D resolve, before any display
+    // scaling. Only copy the contiguous batch, preserving previously sealed rows.
+    VkBufferCopy copies[2] {};
+    for (u32 i = 0; i < 2; ++i)
+    {
+        const VkDeviceSize offset = i * PlaneBytes + first * SoftwareFrame::StrideBytes;
+        copies[i] = {MirrorBytes + offset, offset, rows * SoftwareFrame::StrideBytes};
+    }
+    CmdCopyBuffer(cmd, results, output.buffer, std::size(copies), copies);
     VkMemoryBarrier host {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
     host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
@@ -497,9 +535,10 @@ struct CaptureMirror
 class VulkanRenderer final : public SoftRenderer
 {
 public:
-    VulkanRenderer(NDS& nds, const VulkanDeviceView& view) : SoftRenderer(nds), compositor(view) {}
+    VulkanRenderer(NDS& nds, const VulkanDeviceView& shared, u32 scale)
+        : SoftRenderer(nds), view(shared), requestedScale(scale) {}
     ~VulkanRenderer() override;
-    bool Initialize(const VulkanDeviceView& view, bool compute3D);
+    bool Init() override;
     void Reset() override;
     void Stop() override;
     void PreSavestate() override;
@@ -510,7 +549,14 @@ public:
     void SwapBuffers() override;
     bool GetFramebuffers(void** top, void** bottom) override;
     int Level() const { return !active ? 0 : standby3D ? 2 : 1; }
-    bool Stats(Vulkan3DStats& stats) const { return GetVulkan3DStats(*Rend3D, stats); }
+    bool Stats(Vulkan3DStats& stats) const
+    {
+        if (!GetVulkan3DStats(*Rend3D, stats))
+            return false;
+        // A retry for the screen image can create a fresh 3D renderer.
+        stats.requestedScale = requestedScale;
+        return true;
+    }
     bool FrameSource(VulkanFrameSource& source) const noexcept;
 
 private:
@@ -536,43 +582,83 @@ private:
     void UpdateVRAM(u32 engine);
     void Record(Scanline2D& dst, melonDS::GPU2D& regs, u32 row, bool capture2D);
 
-    Compositor compositor;
+    VulkanDeviceView view;
+    u32 requestedScale; // zero selects software 3D
+    std::optional<Compositor> compositor;
     SoftRenderer2D* engines[2] {};
     std::unique_ptr<SoftRenderer3D> standby3D;
-    VkDescriptorBufferInfo scene {};
+    VkDescriptorBufferInfo scene {}, scaledScene {};
     bool sceneChecked = false;
     CaptureMirror mirror;
     PageTable tables[2];
     u32 first = 0, rows = 0, used = 0;
     u32* pendingDestination[2] {};
     u32 pendingFirst = 0, pendingRows = 0, consecutiveRows = 0;
-    bool nativePair = false, drawingPair = false;
+    bool sealedPair = false, drawingPair = false;
     bool validFront = false;
-    bool active = true;
+    bool active = false;
     bool failedFrame = false;
 };
 
 VulkanRenderer::~VulkanRenderer()
 {
-    compositor.Finish();
+    if (compositor)
+        compositor->Finish();
     // Pending 3D uploads can refer to this compositor's capture buffer.
     // The base class otherwise destroys Rend3D after the derived members.
     if (standby3D)
         Rend3D.reset();
 }
 
-bool VulkanRenderer::Initialize(const VulkanDeviceView& view, bool compute3D)
+bool VulkanRenderer::Init()
 {
+    // GPU::SetRenderer synchronizes captures and drops the old renderer before
+    // calling Init. In particular, never allocate two 8x scenes during a switch.
+    if (compositor)
+        return active;
     engines[0] = dynamic_cast<SoftRenderer2D*>(Rend2D_A.get());
     engines[1] = dynamic_cast<SoftRenderer2D*>(Rend2D_B.get());
-    if (!engines[0] || !engines[1] || !compositor.Init())
+    auto* reference = dynamic_cast<SoftRenderer3D*>(Rend3D.get());
+    if (!engines[0] || !engines[1] || !reference)
         return false;
-    if (compute3D)
+    u32 scale = requestedScale;
+    for (;;)
     {
-        auto* reference = dynamic_cast<SoftRenderer3D*>(Rend3D.get());
-        if (!reference)
-            return false;
-        auto renderer = CreateVulkan3D(GPU.GPU3D, view);
+        std::unique_ptr<Renderer3D> renderer;
+        if (scale)
+            renderer = CreateVulkan3D(GPU.GPU3D, view, scale);
+        u32 actual = 1;
+        if (renderer && !Vulkan3DScaledOutput(*renderer, scaledScene, actual))
+            renderer.reset();
+        if (!renderer)
+        {
+            scaledScene = {};
+            actual = 1;
+        }
+
+        // Compute may already have selected a lower scale. If its screen
+        // image also fails, retire both allocations before retrying together.
+        bool ready = false;
+        try
+        {
+            ready = compositor.emplace(view).Init(actual);
+        }
+        catch (const std::bad_alloc&)
+        {
+            Platform::Log(Platform::Warn, "Out of host memory creating Vulkan screens.\n");
+        }
+        if (!ready)
+        {
+            compositor.reset();
+            if (!renderer)
+                return false;
+            scale = actual / 2;
+            if (scale)
+                Platform::Log(Platform::Warn, "Vulkan %ux composition failed, retrying at %ux.\n", actual, scale);
+            else
+                Platform::Log(Platform::Warn, "Retrying Vulkan 2D without compute 3D.\n");
+            continue;
+        }
         if (renderer)
         {
             // Keep an unthreaded, uninitialized reference for a device failure.
@@ -585,13 +671,14 @@ bool VulkanRenderer::Initialize(const VulkanDeviceView& view, bool compute3D)
                     return static_cast<const VulkanRenderer&>(source).LookupCapture(param, buffer);
                 });
         }
-        else
+        else if (requestedScale)
         {
             LatencyTrace::Mark("vk.3d.fallback");
             Platform::Log(Platform::Warn, "Vulkan 3D initialization failed, using software 3D.\n");
         }
+        active = true;
+        return true;
     }
-    return true;
 }
 
 bool VulkanRenderer::Check3D(bool forceSoftware)
@@ -606,6 +693,7 @@ bool VulkanRenderer::Check3D(bool forceSoftware)
     LatencyTrace::Mark("vk.3d.fallback");
     Platform::Log(Platform::Warn, "Vulkan renderer failed, replaying the scene in software.\n");
     scene = {};
+    scaledScene = {};
     mirror.Invalidate();
     // Vulkan already latched the flat textures and palettes before submitting
     // this scene. Refreshing them now could consume writes for the next scene.
@@ -645,7 +733,7 @@ void VulkanRenderer::Reset()
     Resolve();
     ResetBatch();
     consecutiveRows = 0;
-    nativePair = drawingPair = validFront = false;
+    sealedPair = drawingPair = validFront = false;
     sceneChecked = false;
     scene = {};
     mirror.Invalidate();
@@ -658,7 +746,7 @@ void VulkanRenderer::Stop()
     Resolve();
     ResetBatch();
     consecutiveRows = 0;
-    nativePair = drawingPair = validFront = false;
+    sealedPair = drawingPair = validFront = false;
     mirror.Invalidate();
     failedFrame = false;
     SoftRenderer::Stop();
@@ -668,7 +756,7 @@ void VulkanRenderer::PreSavestate()
 {
     Flush();
     Resolve();
-    nativePair = drawingPair = false;
+    sealedPair = drawingPair = false;
     consecutiveRows = 0;
     mirror.Invalidate();
     if (standby3D)
@@ -684,10 +772,10 @@ bool VulkanRenderer::GetFramebuffers(void** top, void** bottom)
 
 bool VulkanRenderer::FrameSource(VulkanFrameSource& source) const noexcept
 {
-    if (!active || !nativePair || drawingPair != GPU.IsPublishingDrawingFrame() ||
+    if (!active || !sealedPair || drawingPair != GPU.IsPublishingDrawingFrame() ||
         !GPU.GetPresentationFrameId())
         return false;
-    source = compositor.FrameSource();
+    source = compositor->FrameSource();
     return true;
 }
 
@@ -697,7 +785,7 @@ void VulkanRenderer::VBlank()
     // CPU consumer waits on demand, or the next batch retires the upload.
     const bool complete = active && rows && consecutiveRows == Height && !GPU.GPU3D.AbortFrame;
     Flush(complete);
-    nativePair = drawingPair = complete && !failedFrame;
+    sealedPair = drawingPair = complete && !failedFrame;
 }
 
 void VulkanRenderer::SwapBuffers()
@@ -705,7 +793,7 @@ void VulkanRenderer::SwapBuffers()
     // A guest can jump over VBlank by changing VCOUNT. Complete any remaining
     // visible rows before the core's single internal swap in that case.
     Flush();
-    nativePair = nativePair && drawingPair && !failedFrame && !GPU.GPU3D.AbortFrame;
+    sealedPair = sealedPair && drawingPair && !failedFrame && !GPU.GPU3D.AbortFrame;
     drawingPair = false;
     consecutiveRows = 0;
     validFront = !failedFrame;
@@ -719,7 +807,7 @@ void VulkanRenderer::Flush(bool defer)
     if (!rows)
         return;
 
-    if (compositor.Dispatch(first, rows, scene))
+    if (compositor->Dispatch(first, rows, scene, scaledScene))
     {
         pendingFirst = first;
         pendingRows = rows;
@@ -744,7 +832,7 @@ void VulkanRenderer::Resolve()
     if (!pendingRows)
         return;
     const u32 count = std::exchange(pendingRows, 0u);
-    if (!compositor.Finish())
+    if (!compositor->Finish())
     {
         const bool swapped = pendingDestination[0] != DrawingPlane(0);
         Fail2D();
@@ -758,7 +846,7 @@ void VulkanRenderer::Resolve()
     }
     for (u32 screen = 0; screen < 2; ++screen)
         std::memcpy(pendingDestination[screen] + pendingFirst * Width,
-                    compositor.Plane(screen) + pendingFirst * Width, count * SoftwareFrame::StrideBytes);
+                    compositor->Plane(screen) + pendingFirst * Width, count * SoftwareFrame::StrideBytes);
     LatencyTrace::Mark("vk.2d.complete", count);
 }
 
@@ -767,7 +855,7 @@ void VulkanRenderer::Fail2D()
     // Preserve the last complete pair. Old register/VRAM state cannot be
     // replayed from the live GPU when submission or a deferred wait fails.
     failedFrame = true;
-    active = nativePair = drawingPair = false;
+    active = sealedPair = drawingPair = false;
     mirror.Invalidate();
     LatencyTrace::Mark("vk.2d.fallback");
     Platform::Log(Platform::Warn, "Vulkan 2D submission failed, using software rendering.\n");
@@ -791,7 +879,7 @@ void VulkanRenderer::PrepareMirror(u32 row, bool writeCapture)
         mirror.control = control;
         mirror.collecting = true;
         std::memcpy(mirror.native.data(), GPU.VRAM[mirror.bank], BankBytes);
-        std::memcpy(compositor.OriginalBank(), mirror.native.data(), BankBytes);
+        std::memcpy(compositor->OriginalBank(), mirror.native.data(), BankBytes);
     }
     else if (mirror.collecting && mirror.written < mirror.height &&
              (!eligible || control != mirror.control || row != mirror.written))
@@ -825,7 +913,7 @@ bool VulkanRenderer::LookupCapture(u32 texParam, VkDescriptorBufferInfo& source)
         LatencyTrace::Mark("vk.2d.capture.miss", addr);
         return false;
     }
-    source = {compositor.CaptureBuffer(), 2 * offset, 2 * length};
+    source = {compositor->CaptureBuffer(), 2 * offset, 2 * length};
     LatencyTrace::Mark("vk.2d.capture.hit", addr);
     return true;
 }
@@ -833,7 +921,7 @@ bool VulkanRenderer::LookupCapture(u32 texParam, VkDescriptorBufferInfo& source)
 void VulkanRenderer::UpdateVRAM(u32 engine)
 {
     auto& table = tables[engine];
-    u8* pool = compositor.Pages();
+    u8* pool = compositor->Pages();
     if (engine == 0)
     {
         auto bg = GPU.VRAMDirty_ABG.DeriveState(GPU.VRAMMap_ABG, GPU);
@@ -954,13 +1042,13 @@ void VulkanRenderer::Record(Scanline2D& dst, melonDS::GPU2D& regs, u32 row, bool
 void VulkanRenderer::DrawScanline(u32 row)
 {
     Resolve();
-    nativePair = drawingPair = false;
+    sealedPair = drawingPair = false;
     if (row == consecutiveRows && GPU.VCount == row)
         ++consecutiveRows;
     else
         consecutiveRows = Height + 1;
     // Reserve enough room for both engines even if a remap invalidated all
-    // pages. A discontinuity starts a new contiguous image-copy range too.
+    // pages. A discontinuity starts a new contiguous readback range too.
     constexpr u32 MaxRowBytes = 2 * VK2D_PAGE_COUNT * PageBytes;
     if (rows && (row != first + rows || used + MaxRowBytes > PoolBytes))
         Flush();
@@ -995,7 +1083,7 @@ void VulkanRenderer::DrawScanline(u32 row)
 
     if (!rows)
         first = row;
-    auto* lines = compositor.Lines() + 2 * rows;
+    auto* lines = compositor->Lines() + 2 * rows;
     Record(lines[0], GPU.GPU2D_A, row, capture2D);
     Record(lines[1], GPU.GPU2D_B, row, false);
     ++rows;
@@ -1015,15 +1103,12 @@ void VulkanRenderer::DrawScanline(u32 row)
 } // namespace Vulkan2D
 
 std::unique_ptr<Renderer> CreateVulkanRenderer(
-    NDS& nds, const std::shared_ptr<VulkanPresenter::Device>& device, bool compute3D)
+    NDS& nds, const std::shared_ptr<VulkanPresenter::Device>& device, bool compute3D, u32 scale)
 {
     VulkanDeviceView view {};
     if (!GetVulkanDeviceView(device, view))
         return nullptr;
-    auto renderer = std::make_unique<Vulkan2D::VulkanRenderer>(nds, view);
-    if (!renderer->Initialize(view, compute3D))
-        return nullptr;
-    return renderer;
+    return std::make_unique<Vulkan2D::VulkanRenderer>(nds, view, compute3D ? Vulkan3DRequestedScale(scale) : 0);
 }
 
 int VulkanRendererLevel(const Renderer& renderer) noexcept

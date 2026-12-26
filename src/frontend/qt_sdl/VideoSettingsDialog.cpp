@@ -45,7 +45,11 @@ void VideoSettingsDialog::updateControls()
     updateVSyncControls(backend == ScreenDisplayBackend::OpenGL);
     bool vulkanDisplay = softwareRenderer && backend == ScreenDisplayBackend::Vulkan;
     ui->grpVulkanOptions->setEnabled(vulkanDisplay);
-    ui->cbVulkan3D->setEnabled(vulkanDisplay && ui->cbVulkan2D->isChecked());
+    bool vulkan3DAvailable = vulkanDisplay && ui->cbVulkan2D->isChecked();
+    ui->cbVulkan3D->setEnabled(vulkan3DAvailable);
+    bool vulkanScaleAvailable = vulkan3DAvailable && ui->cbVulkan3D->isChecked();
+    ui->lblVulkanResolution->setEnabled(vulkanScaleAvailable);
+    ui->cbxVulkanResolution->setEnabled(vulkanScaleAvailable);
     ui->cbSoftwareThreaded->setEnabled(softwareRenderer);
     ui->cbxGLResolution->setEnabled(!softwareRenderer);
     ui->cbBetterPolygons->setEnabled(renderer == renderer3D_OpenGL);
@@ -63,6 +67,7 @@ VideoSettingsDialog::VideoSettingsDialog(QWidget* parent) : QDialog(parent), ui(
     oldRenderer = cfg.GetInt("3D.Renderer");
     oldGLDisplay = cfg.GetBool("Screen.UseGL");
     oldVulkanDisplay = cfg.GetBool("Screen.UseVulkan");
+    oldVulkanScale = cfg.GetInt("3D.Vulkan.ScaleFactor");
     oldVSync = cfg.GetBool("Screen.VSync");
     oldVSyncInterval = cfg.GetInt("Screen.VSyncInterval");
     oldSoftThreaded = cfg.GetBool("3D.Soft.Threaded");
@@ -114,6 +119,20 @@ VideoSettingsDialog::VideoSettingsDialog(QWidget* parent) : QDialog(parent), ui(
     bindVulkanOption(ui->cbVulkan2D, "Screen.Vulkan2D", oldVulkan2D);
     bindVulkanOption(ui->cbVulkan3D, "Screen.Vulkan3D", oldVulkan3D);
 
+    for (int scale : {1, 2, 4, 8})
+        ui->cbxVulkanResolution->addItem(tr("%1× (%2×%3)").arg(scale).arg(256 * scale).arg(192 * scale), scale);
+    ui->cbxVulkanResolution->setCurrentIndex(ui->cbxVulkanResolution->findData(oldVulkanScale));
+    connect(ui->cbxVulkanResolution, qOverload<int>(&QComboBox::activated), this, [this](int index)
+    {
+        auto& cfg = emuInstance->getGlobalConfig();
+        const int scale = ui->cbxVulkanResolution->itemData(index).toInt();
+        if (scale == cfg.GetInt("3D.Vulkan.ScaleFactor"))
+            return;
+        cfg.SetInt("3D.Vulkan.ScaleFactor", scale);
+        changedVulkanScale = true;
+        emit updateVideoSettings(false);
+    });
+
     ui->cbVSync->setChecked(oldVSync != 0);
     ui->sbVSyncInterval->setValue(oldVSyncInterval);
 
@@ -158,12 +177,17 @@ void VideoSettingsDialog::on_VideoSettingsDialog_rejected()
     cfg.SetBool("Screen.VulkanFramePacing", oldVulkanFramePacing);
     cfg.SetBool("Screen.Vulkan2D", oldVulkan2D);
     cfg.SetBool("Screen.Vulkan3D", oldVulkan3D);
+    cfg.SetInt("3D.Vulkan.ScaleFactor", oldVulkanScale);
     cfg.SetBool("Screen.VSync", oldVSync);
     cfg.SetInt("Screen.VSyncInterval", oldVSyncInterval);
     cfg.SetBool("3D.Soft.Threaded", oldSoftThreaded);
     cfg.SetInt("3D.GL.ScaleFactor", oldGLScale);
     cfg.SetBool("3D.GL.BetterPolygons", oldGLBetterPolygons);
     cfg.SetBool("3D.GL.HiresCoordinates", oldHiresCoordinates);
+
+    // The modeless dialog can be open when another action saves a live preview.
+    if (changedVulkanScale)
+        Config::Save();
 
     emit updateVideoSettings(previousBackend != GetScreenDisplayBackend(cfg));
 

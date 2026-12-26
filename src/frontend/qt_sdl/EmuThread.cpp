@@ -138,6 +138,8 @@ void EmuThread::updateVideoSettings()
         next.pacing = cfg.GetBool("Screen.VulkanFramePacing");
         if (cfg.GetBool("Screen.Vulkan2D"))
             next.vulkanLevel = cfg.GetBool("Screen.Vulkan3D") ? 2 : 1;
+        if (next.vulkanLevel == 2)
+            next.vulkanScale = cfg.GetInt("3D.Vulkan.ScaleFactor");
     }
 #endif
     QMutexLocker lock(&videoConfigMutex);
@@ -1071,9 +1073,11 @@ void EmuThread::updateRenderer()
     bool rebuild = videoRenderer != lastVideoRenderer;
 #ifdef VULKAN_ENABLED
     const int level = useOpenGL ? 0 : video.vulkanLevel;
+    const u32 scale = level == 2 ? video.vulkanScale : 1;
     QMutexLocker deviceLock(level || requestedVulkanLevel ? &emuInstance->vulkanRenderMutex : nullptr);
-    rebuild |= requestedVulkanLevel != level;
+    rebuild |= requestedVulkanLevel != level || requestedVulkanScale != scale;
     requestedVulkanLevel = level;
+    requestedVulkanScale = scale;
 #endif
     if (rebuild)
     {
@@ -1086,7 +1090,7 @@ void EmuThread::updateRenderer()
                 if (level)
                 {
                     if (auto device = emuInstance->vulkanDevice.lock())
-                        renderer = CreateVulkanRenderer(*nds, device, level == 2);
+                        renderer = CreateVulkanRenderer(*nds, device, level == 2, scale);
                 }
 #endif
                 if (!renderer)
