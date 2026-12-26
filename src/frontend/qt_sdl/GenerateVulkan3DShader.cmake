@@ -110,10 +110,14 @@ endforeach()
 
 string(APPEND GLSL_OUTPUT
     "layout (constant_id = 0) const uint ScaleFactor = 1U;\n"
-    "const uint Scale = (ScaleFactor == 2U) ? 2U : 1U;\n"
+    "layout (constant_id = 1) const uint MaxWorkTilesOverride = 0U;\n"
+    "const uint Scale = (ScaleFactor == 8U) ? 8U : ((ScaleFactor == 4U) ? 4U : ((ScaleFactor == 2U) ? 2U : 1U));\n"
     "const int ScreenWidth = int(${SCREEN_WIDTH}U * Scale);\n"
     "const int ScreenHeight = int(${SCREEN_HEIGHT}U * Scale);\n"
-    "const int MaxWorkTiles = int(${MAX_WORK_TILES}U * Scale * Scale);\n"
+    "const uint DefaultMaxWorkTiles = ${MAX_WORK_TILES}U * Scale * Scale;\n"
+    "const uint RawMaxWorkTiles = (MaxWorkTilesOverride != 0U) ? MaxWorkTilesOverride : DefaultMaxWorkTiles;\n"
+    "const uint MaxWorkTilesU = (RawMaxWorkTiles > 2097120U) ? 2097120U : RawMaxWorkTiles;\n"
+    "const int MaxWorkTiles = int(MaxWorkTilesU);\n"
     "#define TileSize ${TILE_SIZE}\n"
     "const int CoarseTileCountY = ${COARSE_TILE_COUNT_Y};\n"
     "#define CoarseTileArea ${COARSE_TILE_AREA}\n"

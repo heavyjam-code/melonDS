@@ -40,7 +40,7 @@ namespace
 {
 using namespace Vulkan3DSpan;
 
-// Native-resolution geometry and descriptor ABI shared with Vulkan3DShaders.
+// Native reference dimensions and descriptor ABI shared with Vulkan3DShaders.
 constexpr u32 TileSize = 8;
 constexpr u32 TilesX = Width / TileSize, TilesY = Height / TileSize;
 constexpr u32 TileCount = TilesX * TilesY;
@@ -48,15 +48,17 @@ constexpr u32 MaxVariants = 256;
 constexpr u32 MaxWorkTiles = TileCount * 16;
 constexpr u32 BinStride = MaxPolygons / 32;
 constexpr u32 FrameBytes = Width * Height * sizeof(u32);
-constexpr u32 TileBytes = MaxWorkTiles * TileSize * TileSize * sizeof(u32);
-constexpr u32 NumBindings = 17;
-constexpr u32 NumPipelines = 33;
+constexpr u32 TileBytes = TileSize * TileSize * sizeof(u32);
+constexpr u32 SpanGroupsPerRow = 32768;
+constexpr u32 NumBindings = 18;
+constexpr u32 NumStorageBuffers = NumBindings - 5 - 1; // Five samplers and one uniform.
+constexpr u32 NumPipelines = 34;
 static_assert(MaxWorkTiles == 12288 && std::size(kVulkan3DShaders) == NumPipelines);
 
 enum Binding : u32
 {
     Polygons, XSpans, YSpans, DepthTiles, AttrTiles, Results, Bins, Work, ColorTiles,
-    Meta, Indices, CurrentTexture, Capture128, Capture256, ClearColor, ClearDepth, Output,
+    Meta, Indices, CurrentTexture, Capture128, Capture256, ClearColor, ClearDepth, Output, ScaledOutput,
 };
 
 struct BinHeader
@@ -163,6 +165,7 @@ struct Buffer
     VkBuffer Handle {};
     VkDeviceMemory Memory {};
     VkDeviceSize Size {};
+    VkDeviceSize Allocated {};
     void* Mapped {};
 };
 
@@ -222,6 +225,14 @@ public:
         output = {Buffers[Output].Handle, 0, FrameBytes};
         return true;
     }
+    bool GetScaledOutput(VkDescriptorBufferInfo& output, u32& scale) const noexcept
+    {
+        if (Failed)
+            return false;
+        output = {Buffers[Scale == 1 ? Output : ScaledOutput].Handle, 0, FrameBytes * AreaScale};
+        scale = Scale;
+        return true;
+    }
 
 private:
     struct Loader
@@ -240,6 +251,9 @@ private:
     VULKAN_3D_FUNCTIONS(DECLARE)
 #undef DECLARE
     VkPhysicalDeviceMemoryProperties MemoryProperties {};
+    VkDeviceSize MaxAllocationSize {}, MaxBufferSize {}, StorageLimit {};
+    u32 SpanLimit = 0;
+    u32 BoundIndices = 0;
     VkCommandPool CommandPool {};
     VkCommandBuffer Cmd {};
     VkFence Fence {};
@@ -276,6 +290,7 @@ private:
     void InitResources();
     void InitDescriptors();
     void InitPipelines();
+    void PrepareSpans(u32 count);
     void UpdateTexture(u32 index, const Variant& variant);
     u32 MemoryType(u32 bits, VkMemoryPropertyFlags required, VkMemoryPropertyFlags preferred = 0);
     void Allocate(VkDeviceMemory& memory, const VkMemoryRequirements& requirements, bool host);
@@ -313,18 +328,32 @@ void Vulkan3D::LoadFunctions()
     const auto name = reinterpret_cast<PFN_##name>(View.getInstanceProcAddr(View.instance, #name)); \
     if (!name) throw Failure {#name};
     INSTANCE(vkGetPhysicalDeviceMemoryProperties)
-    INSTANCE(vkGetPhysicalDeviceProperties)
+    INSTANCE(vkGetPhysicalDeviceProperties2)
     INSTANCE(vkGetPhysicalDeviceFormatProperties)
 #undef INSTANCE
     vkGetPhysicalDeviceMemoryProperties(View.physicalDevice, &MemoryProperties);
-    VkPhysicalDeviceProperties properties {};
-    vkGetPhysicalDeviceProperties(View.physicalDevice, &properties);
-    const auto& limits = properties.limits;
-    if (limits.maxStorageBufferRange < sizeof(SpanSetupX) * MaxIndices * Scale ||
-        limits.maxComputeWorkGroupCount[0] < (MaxIndices * Scale + 31) / 32 ||
-        limits.maxComputeWorkGroupCount[2] < MaxWorkTiles * AreaScale)
-        throw Failure {"insufficient storage range or dispatch limits", VK_ERROR_FEATURE_NOT_PRESENT};
-    if (limits.maxPerStageDescriptorStorageBuffers < 11 || limits.maxDescriptorSetStorageBuffers < 11 ||
+    VkPhysicalDeviceMaintenance4Properties maintenance4 {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_PROPERTIES};
+    VkPhysicalDeviceMaintenance3Properties maintenance3 {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES,
+                                                         &maintenance4};
+    VkPhysicalDeviceProperties2 properties {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &maintenance3};
+    vkGetPhysicalDeviceProperties2(View.physicalDevice, &properties);
+    const auto& limits = properties.properties.limits;
+    MaxAllocationSize = maintenance3.maxMemoryAllocationSize;
+    MaxBufferSize = std::min(MaxAllocationSize, maintenance4.maxBufferSize);
+    StorageLimit = std::min<VkDeviceSize>(MaxBufferSize, limits.maxStorageBufferRange);
+    // Some devices support only a 128 MiB storage range. Fit the tile arrays
+    // to it, use the exact same bound in all shaders and check the raw count
+    // at the fence. Never publish a partially rasterized scene.
+    Stats.workTileCapacity = u32(std::min<VkDeviceSize>(MaxWorkTiles * AreaScale, StorageLimit / TileBytes));
+    SpanLimit = u32(std::min<VkDeviceSize>(MaxIndices * Scale, StorageLimit / sizeof(SpanSetupX)));
+    if (SpanLimit < MaxIndices || Stats.workTileCapacity < TileCount * AreaScale ||
+        StorageLimit < FrameBytes * 6 * AreaScale)
+        throw Failure {"insufficient storage range", VK_ERROR_FEATURE_NOT_PRESENT};
+    // Vulkan guarantees at least 65535 workgroups on each axis. The span
+    // and raster stages split larger dispatches over two dimensions.
+    static_assert(SpanGroupsPerRow <= 65535 && (MaxWorkTiles * 8 * 8 + 31) / 32 <= 65535);
+    if (limits.maxPerStageDescriptorStorageBuffers < NumStorageBuffers ||
+        limits.maxDescriptorSetStorageBuffers < NumStorageBuffers ||
         limits.maxPerStageResources < NumBindings || limits.maxPerStageDescriptorSamplers < 5 ||
         limits.maxPerStageDescriptorSampledImages < 5)
         throw Failure {"insufficient compute descriptors", VK_ERROR_FEATURE_NOT_PRESENT};
@@ -359,6 +388,8 @@ u32 Vulkan3D::MemoryType(u32 bits, VkMemoryPropertyFlags required, VkMemoryPrope
 
 void Vulkan3D::Allocate(VkDeviceMemory& memory, const VkMemoryRequirements& requirements, bool host)
 {
+    if (requirements.size > MaxAllocationSize)
+        throw Failure {"memory allocation limit", VK_ERROR_OUT_OF_DEVICE_MEMORY};
     VkMemoryAllocateInfo info {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
     info.allocationSize = requirements.size;
     info.memoryTypeIndex = host
@@ -370,6 +401,8 @@ void Vulkan3D::Allocate(VkDeviceMemory& memory, const VkMemoryRequirements& requ
 
 void Vulkan3D::MakeBuffer(Buffer& buffer, VkDeviceSize size, VkBufferUsageFlags usage, bool host)
 {
+    if (size > MaxBufferSize || ((usage & VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) && size > StorageLimit))
+        throw Failure {"buffer size limit", VK_ERROR_FEATURE_NOT_PRESENT};
     VkBufferCreateInfo info {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     info.size = size;
     info.usage = usage;
@@ -378,6 +411,9 @@ void Vulkan3D::MakeBuffer(Buffer& buffer, VkDeviceSize size, VkBufferUsageFlags 
     VkMemoryRequirements requirements {};
     vkGetBufferMemoryRequirements(Device, buffer.Handle, &requirements);
     Allocate(buffer.Memory, requirements, host);
+    buffer.Allocated = requirements.size;
+    Stats.bufferBytes += buffer.Allocated;
+    Stats.peakBufferBytes = std::max(Stats.peakBufferBytes, Stats.bufferBytes);
     Check(vkBindBufferMemory(Device, buffer.Handle, buffer.Memory, 0), "vkBindBufferMemory");
     if (host)
     {
@@ -392,6 +428,7 @@ void Vulkan3D::Destroy(Buffer& buffer)
     if (buffer.Mapped) vkUnmapMemory(Device, buffer.Memory);
     if (buffer.Handle) vkDestroyBuffer(Device, buffer.Handle, nullptr);
     if (buffer.Memory) vkFreeMemory(Device, buffer.Memory, nullptr);
+    Stats.bufferBytes -= buffer.Allocated;
     buffer = {};
 }
 
@@ -444,22 +481,26 @@ void Vulkan3D::InitResources()
     Created(vkCreateFence(Device, &fence, nullptr, &Fence), Fence, "vkCreateFence");
 
     constexpr auto storage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-    // Supersampling adds rows to each polygon, and tiles in both dimensions.
-    // The scene, textures, uniforms and native output remain unscaled.
+    // The compact CPU indices cover every supported row. Start the GPU's
+    // much larger X span cache at no more than 72 MiB and grow between scenes.
+    Stats.spanCapacity = std::min(SpanLimit, MaxIndices * 2);
     const auto binSize = sizeof(BinHeader) + AreaScale * TileCount * (BinStride / 32 + 2 * BinStride) * sizeof(u32);
     MakeBuffer(Buffers[Polygons], sizeof(RenderPolygon) * MaxPolygons, storage, true);
-    MakeBuffer(Buffers[XSpans], sizeof(SpanSetupX) * MaxIndices * Scale, storage, false);
+    MakeBuffer(Buffers[XSpans], sizeof(SpanSetupX) * Stats.spanCapacity, storage, false);
     MakeBuffer(Buffers[YSpans], sizeof(SpanSetupY) * MaxYSpans, storage, true);
     for (auto binding : {ColorTiles, DepthTiles, AttrTiles})
-        MakeBuffer(Buffers[binding], TileBytes * AreaScale, storage, false);
+        MakeBuffer(Buffers[binding], TileBytes * Stats.workTileCapacity, storage, false);
     MakeBuffer(Buffers[Results], FrameBytes * 6 * AreaScale, storage, false);
     MakeBuffer(Buffers[Bins], binSize, storage | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
                VK_BUFFER_USAGE_TRANSFER_SRC_BIT, false);
-    MakeBuffer(Buffers[Work], MaxWorkTiles * AreaScale * 4 * sizeof(u32), storage, false);
+    MakeBuffer(Buffers[Work], Stats.workTileCapacity * 4 * sizeof(u32), storage, false);
     MakeBuffer(Buffers[Meta], sizeof(MetaUniform), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, true);
-    MakeBuffer(Buffers[Indices], sizeof(SetupIndices) * MaxIndices * Scale, storage, true);
+    MakeBuffer(Buffers[Indices], sizeof(SetupIndices) * SpanLimit, storage, true);
     // The trailing word receives the GPU's unclamped tile count for overflow detection.
-    MakeBuffer(Buffers[Output], FrameBytes + sizeof(u32), storage | VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
+    MakeBuffer(Buffers[Output], FrameBytes + sizeof(u32),
+               storage | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true);
+    if (Scale > 1)
+        MakeBuffer(Buffers[ScaledOutput], FrameBytes * AreaScale, storage | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, false);
 
     constexpr VkSamplerAddressMode modes[] = {
         VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_SAMPLER_ADDRESS_MODE_REPEAT,
@@ -498,7 +539,7 @@ void Vulkan3D::InitDescriptors()
             "vkCreateDescriptorSetLayout");
 
     const VkDescriptorPoolSize sizes[] = {
-        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 11 * MaxVariants},
+        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, NumStorageBuffers * MaxVariants},
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, MaxVariants},
         {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 5 * MaxVariants},
     };
@@ -539,7 +580,8 @@ void Vulkan3D::InitDescriptors()
             write.pImageInfo = &images[i - CurrentTexture];
         else
         {
-            buffers[i] = {Buffers[i].Handle, 0, i == Output ? FrameBytes : Buffers[i].Size};
+            const auto binding = i == ScaledOutput && Scale == 1 ? Output : i;
+            buffers[i] = {Buffers[binding].Handle, 0, binding == Output ? FrameBytes : Buffers[binding].Size};
             write.pBufferInfo = &buffers[i];
         }
     }
@@ -548,6 +590,47 @@ void Vulkan3D::InitDescriptors()
         for (auto& write : writes)
             write.dstSet = set;
         vkUpdateDescriptorSets(Device, NumBindings, writes, 0, nullptr);
+    }
+}
+
+void Vulkan3D::PrepareSpans(u32 count)
+{
+    // The previous scene's fence has retired all uses of the scratch buffer
+    // and descriptor sets. Neither externally visible output buffer moves.
+    Stats.peakSpans = std::max(Stats.peakSpans, count);
+    if (count > Stats.spanCapacity)
+    {
+        const u32 capacity = std::min(SpanLimit, std::max(count, Stats.spanCapacity * 2));
+        auto& spans = Buffers[XSpans];
+        Destroy(spans);
+        MakeBuffer(spans, sizeof(SpanSetupX) * capacity, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false);
+        Stats.spanCapacity = capacity;
+        const VkDescriptorBufferInfo buffer {spans.Handle, 0, spans.Size};
+        VkWriteDescriptorSet write {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        write.dstBinding = XSpans;
+        write.descriptorCount = 1;
+        write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        write.pBufferInfo = &buffer;
+        for (auto set : Sets)
+        {
+            write.dstSet = set;
+            vkUpdateDescriptorSets(Device, 1, &write, 0, nullptr);
+        }
+    }
+
+    // Only set zero interpolates spans. Its runtime array length excludes
+    // padding in the last workgroup and in the last row of a 2D dispatch.
+    if (count != BoundIndices)
+    {
+        const VkDescriptorBufferInfo buffer {Buffers[Indices].Handle, 0, count * sizeof(SetupIndices)};
+        VkWriteDescriptorSet write {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        write.dstSet = Sets[0];
+        write.dstBinding = Indices;
+        write.descriptorCount = 1;
+        write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        write.pBufferInfo = &buffer;
+        vkUpdateDescriptorSets(Device, 1, &write, 0, nullptr);
+        BoundIndices = count;
     }
 }
 
@@ -576,10 +659,13 @@ void Vulkan3D::InitPipelines()
     Created(vkCreatePipelineLayout(Device, &layout, nullptr, &PipelineLayout), PipelineLayout,
             "vkCreatePipelineLayout");
 
-    const VkSpecializationMapEntry entry {0, 0, sizeof(Scale)};
-    const VkSpecializationInfo scale {1, &entry, sizeof(Scale), &Scale};
+    const u32 constants[] {Scale, Stats.workTileCapacity};
+    const VkSpecializationMapEntry entries[] {{0, 0, sizeof(u32)}, {1, sizeof(u32), sizeof(u32)}};
+    const VkSpecializationInfo specialization {std::size(entries), entries, sizeof(constants), constants};
     for (u32 i = 0; i < NumPipelines; ++i)
     {
+        if (i == 33 && Scale == 1)
+            continue;
         VkShaderModuleCreateInfo moduleInfo {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
         moduleInfo.codeSize = kVulkan3DShaders[i].size;
         moduleInfo.pCode = kVulkan3DShaders[i].data;
@@ -591,7 +677,7 @@ void Vulkan3D::InitPipelines()
         pipeline.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
         pipeline.stage.module = module;
         pipeline.stage.pName = "main";
-        pipeline.stage.pSpecializationInfo = &scale;
+        pipeline.stage.pSpecializationInfo = &specialization;
         const VkResult result = vkCreateComputePipelines(Device, View.pipelineCache, 1, &pipeline,
                                                           nullptr, &Pipelines[i]);
         vkDestroyShaderModule(Device, module, nullptr);
@@ -940,7 +1026,8 @@ void Vulkan3D::Dispatch(const MetaUniform& meta, u32 numIndices, bool wbuffer)
     {
         ComputeBarrier();
         dispatch(22, (meta.NumVariants + 31) / 32); // Clear indirect counts.
-        dispatch(wbuffer, (numIndices + 31) / 32); // Interpolate X spans.
+        const u32 groups = (numIndices + 31) / 32;
+        dispatch(wbuffer, std::min(groups, SpanGroupsPerRow), (groups + SpanGroupsPerRow - 1) / SpanGroupsPerRow);
         ComputeBarrier();
         dispatch(2, (meta.NumPolygons + 31) / 32, TilesX * Scale / 8, TilesY * Scale / 4);
         ComputeBarrier();
@@ -981,11 +1068,16 @@ void Vulkan3D::Dispatch(const MetaUniform& meta, u32 numIndices, bool wbuffer)
     ComputeBarrier();
     dispatch(3 + wbuffer, TilesX * Scale, TilesY * Scale); // Depth, shadows and blending.
     // This dependency also retires the preceding 2D batch's compute reads
-    // before the final pass overwrites the native output on the same queue.
+    // before the final pass overwrites either output on the same queue.
     ComputeBarrier();
 
     const u32 effects = ((meta.DispCnt >> 5) & 1) | ((meta.DispCnt >> 6) & 2) | ((meta.DispCnt >> 2) & 4);
-    dispatch(25 + effects, Width / 32, Height); // Resolve into the native 2D/capture interface.
+    dispatch(25 + effects, Width * Scale / 32, Height * Scale);
+    if (Scale > 1)
+    {
+        ComputeBarrier();
+        dispatch(33, Width / 32, Height); // Native, alpha-weighted guest/capture resolve.
+    }
 
     VkMemoryBarrier2 barrier {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
     VkDependencyInfo dep {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
@@ -1003,8 +1095,10 @@ void Vulkan3D::Dispatch(const MetaUniform& meta, u32 numIndices, bool wbuffer)
         barrier.srcStageMask |= VK_PIPELINE_STAGE_2_COPY_BIT;
         barrier.srcAccessMask |= VK_ACCESS_2_TRANSFER_WRITE_BIT;
     }
-    barrier.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
-    barrier.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+    barrier.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                           VK_PIPELINE_STAGE_2_COPY_BIT;
+    barrier.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+                            VK_ACCESS_2_TRANSFER_READ_BIT;
     vkCmdPipelineBarrier2(Cmd, &dep);
 }
 
@@ -1032,6 +1126,7 @@ void Vulkan3D::Submit()
     auto* polygons = static_cast<RenderPolygon*>(Buffers[Polygons].Mapped);
     Builder builder {static_cast<SpanSetupY*>(Buffers[YSpans].Mapped),
                      static_cast<SetupIndices*>(Buffers[Indices].Mapped), s32(Scale)};
+    builder.IndexCapacity = SpanLimit;
     bool wbuffer = false;
     for (u32 i = 0; i < GPU3D.RenderNumPolygons; ++i)
     {
@@ -1050,13 +1145,7 @@ void Vulkan3D::Submit()
         polygons[meta.NumPolygons++] = rp;
     }
     if (builder.NumIndices)
-    {
-        // A partial workgroup still reads all 32 inputs. Duplicate a valid
-        // row for the tail, whose interpolated spans are never binned.
-        const auto tail = builder.Indices[builder.NumIndices - 1];
-        const u32 padded = (builder.NumIndices + 31) & ~31u;
-        std::fill(builder.Indices + builder.NumIndices, builder.Indices + padded, tail);
-    }
+        PrepareSpans(builder.NumIndices);
     else
         UpdateTexture(0, {});
 
@@ -1136,10 +1225,15 @@ void Vulkan3D::FinishRendering()
         return;
     }
     const auto* output = static_cast<const u32*>(Buffers[Output].Mapped);
-    if (BinnedScene && output[Width * Height] > MaxWorkTiles * AreaScale)
+    if (BinnedScene)
     {
-        Fail({"tile work capacity"});
-        return;
+        const u32 workTiles = output[Width * Height];
+        Stats.peakWorkTiles = std::max(Stats.peakWorkTiles, workTiles);
+        if (workTiles > Stats.workTileCapacity)
+        {
+            Fail({"tile work capacity"});
+            return;
+        }
     }
     HasScene = true;
 }
@@ -1157,16 +1251,24 @@ u32* Vulkan3D::GetLine(int line)
 }
 }
 
-std::unique_ptr<Renderer3D> CreateVulkan3D(GPU3D& gpu, const VulkanDeviceView& view)
+u32 Vulkan3DRequestedScale(u32 configured) noexcept
 {
     const char* setting = std::getenv("MELONDS_VULKAN_3D_SCALE");
-    return CreateVulkan3D(gpu, view, setting && std::strcmp(setting, "2") == 0 ? 2 : 1);
+    if (setting && setting[0] && !setting[1] && Vulkan3DSpan::IsValidScale(setting[0] - '0'))
+        return setting[0] - '0';
+    return Vulkan3DSpan::IsValidScale(configured) ? configured : 1;
+}
+
+std::unique_ptr<Renderer3D> CreateVulkan3D(GPU3D& gpu, const VulkanDeviceView& view)
+{
+    return CreateVulkan3D(gpu, view, Vulkan3DRequestedScale(1));
 }
 
 std::unique_ptr<Renderer3D> CreateVulkan3D(GPU3D& gpu, const VulkanDeviceView& view, u32 scale)
 {
-    if (scale != 2)
+    if (!Vulkan3DSpan::IsValidScale(scale))
         scale = 1;
+    const u32 requested = scale;
     for (;;)
     {
         try
@@ -1174,7 +1276,9 @@ std::unique_ptr<Renderer3D> CreateVulkan3D(GPU3D& gpu, const VulkanDeviceView& v
             auto renderer = std::make_unique<Vulkan3D>(gpu, view, scale);
             if (renderer->Init())
             {
+                renderer->Stats.requestedScale = requested;
                 LatencyTrace::Mark("vk3d.scale", scale);
+                LatencyTrace::Mark("vk3d.work_tiles", renderer->Stats.workTileCapacity);
                 return renderer;
             }
             if (renderer->DeviceLost)
@@ -1186,8 +1290,8 @@ std::unique_ptr<Renderer3D> CreateVulkan3D(GPU3D& gpu, const VulkanDeviceView& v
         }
         if (scale == 1)
             return nullptr;
-        Platform::Log(Platform::Warn, "Retrying Vulkan 3D at native resolution.\n");
-        scale = 1;
+        scale /= 2;
+        Platform::Log(Platform::Warn, "Retrying Vulkan 3D at %ux.\n", scale);
     }
 }
 
@@ -1201,6 +1305,12 @@ bool Vulkan3DOutput(const Renderer3D& renderer, VkDescriptorBufferInfo& output) 
 {
     const auto* vk = dynamic_cast<const Vulkan3D*>(&renderer);
     return vk && vk->GetOutput(output);
+}
+
+bool Vulkan3DScaledOutput(const Renderer3D& renderer, VkDescriptorBufferInfo& output, u32& scale) noexcept
+{
+    const auto* vk = dynamic_cast<const Vulkan3D*>(&renderer);
+    return vk && vk->GetScaledOutput(output, scale);
 }
 
 bool GetVulkan3DStats(const Renderer3D& renderer, Vulkan3DStats& stats) noexcept

@@ -1,5 +1,6 @@
-# Compiles the 33 Vulkan 3D compute shaders at build time from src/GPU3D_Compute_shaders.h
-# into ${VULKAN_SHADER_DIR}/Vulkan3DShaders.h (kVulkan3DShaders[33]).
+# Compiles the 34 Vulkan 3D compute shaders at build time from src/GPU3D_Compute_shaders.h
+# and src/frontend/qt_sdl/Vulkan3DResolve.comp into ${VULKAN_SHADER_DIR}/Vulkan3DShaders.h
+# (kVulkan3DShaders[34]).
 #
 # Expected to be included from Vulkan3D.cmake after VulkanPresenter.cmake has defined
 # VULKAN_GLSL_COMPILER, VULKAN_GLSL_COMPILER_NAME and VULKAN_SHADER_DIR.
@@ -32,8 +33,9 @@ set(_VK3D_EMBED_SCRIPT "${_VK3D_HELPER_DIR}/EmbedVulkan3DShaders.cmake")
 set(_VK3D_LIST_FILE "${CMAKE_CURRENT_LIST_FILE}")
 
 # Base 1x (256x192) parameters; specialization constant id 0 (uint ScaleFactor,
-# valid 1 or 2, default 1) scales ScreenWidth/ScreenHeight by Scale and
-# MaxWorkTiles by Scale^2 while keeping TileSize=8 and CoarseTileCountY=4 fixed.
+# valid 1, 2, 4 or 8, default 1) scales ScreenWidth/ScreenHeight by Scale, and
+# id 1 (uint MaxWorkTilesOverride, default 0 -> 12288*Scale^2) overrides tile
+# work capacity while keeping TileSize=8 and CoarseTileCountY=4 fixed.
 set(_VK3D_SCREEN_WIDTH 256)
 set(_VK3D_SCREEN_HEIGHT 192)
 set(_VK3D_TILE_SIZE 8)
@@ -46,7 +48,8 @@ set(VULKAN_3D_SHADER_WORK_DIR "${VULKAN_SHADER_DIR}/3d")
 file(MAKE_DIRECTORY "${VULKAN_SHADER_DIR}")
 file(MAKE_DIRECTORY "${VULKAN_3D_SHADER_WORK_DIR}")
 
-# Exact 33-variant order matching ComputeRenderer3D::ShaderCompileStep (indices 0..32).
+# Exact 33-variant order matching ComputeRenderer3D::ShaderCompileStep (indices 0..32),
+# followed by index 33 (scaled-to-native alpha-aware resolve from Vulkan3DResolve.comp).
 # Format: "<stem>|<StageSymbol>|<CommaSeparatedDefines>"
 set(_VK3D_SHADER_SPECS
     "00_InterpSpans_ZBuffer|InterpSpans|InterpSpans,ZBuffer"
@@ -120,6 +123,20 @@ foreach (_SPEC ${_VK3D_SHADER_SPECS})
     list(APPEND VULKAN_3D_SPV_FILES "${_SPV_FILE}")
     list(APPEND _VK3D_MANIFEST_LIST "${_STEM}")
 endforeach()
+
+set(_VK3D_RESOLVE_STEM "33_ResolveFinal")
+set(_VK3D_RESOLVE_SOURCE "${_VK3D_HELPER_DIR}/Vulkan3DResolve.comp")
+set(_VK3D_RESOLVE_SPV "${VULKAN_3D_SHADER_WORK_DIR}/${_VK3D_RESOLVE_STEM}.spv")
+
+add_custom_command(
+    OUTPUT "${_VK3D_RESOLVE_SPV}"
+    COMMAND "${VULKAN_GLSL_COMPILER}" ${VULKAN_3D_GLSL_FLAGS} -o "${_VK3D_RESOLVE_SPV}" "${_VK3D_RESOLVE_SOURCE}"
+    DEPENDS "${_VK3D_RESOLVE_SOURCE}" "${_VK3D_LIST_FILE}"
+    COMMENT "Compiling Vulkan 3D shader ${_VK3D_RESOLVE_STEM}"
+    VERBATIM)
+
+list(APPEND VULKAN_3D_SPV_FILES "${_VK3D_RESOLVE_SPV}")
+list(APPEND _VK3D_MANIFEST_LIST "${_VK3D_RESOLVE_STEM}")
 
 string(REPLACE ";" "," _VK3D_MANIFEST "${_VK3D_MANIFEST_LIST}")
 set(VULKAN_3D_SHADERS_HEADER "${VULKAN_SHADER_DIR}/Vulkan3DShaders.h")

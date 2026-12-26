@@ -1,0 +1,102 @@
+/*
+    Copyright 2016-2026 melonDS team
+
+    This file is part of melonDS.
+
+    melonDS is free software: you can redistribute it and/or modify it under
+    the terms of the GNU General Public License as published by the Free
+    Software Foundation, either version 3 of the License, or (at your option)
+    any later version.
+
+    melonDS is distributed in the hope that it will be useful, but WITHOUT ANY
+    WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+    FOR A PARTICULAR PURPOSE. See the GNU General Public License for more details.
+
+    You should have received a copy of the GNU General Public License along
+    with melonDS. If not, see http://www.gnu.org/licenses/.
+*/
+
+#version 450
+
+layout (local_size_x = 32) in;
+
+layout (constant_id = 0) const uint ScaleFactor = 1U;
+const uint Scale = (ScaleFactor == 8U) ? 8U : ((ScaleFactor == 4U) ? 4U : ((ScaleFactor == 2U) ? 2U : 1U));
+const uint NativeWidth = 256U;
+const uint NativeHeight = 192U;
+const uint ScaledWidth = NativeWidth * Scale;
+const uint ScaledHeight = NativeHeight * Scale;
+const uint ScaledPixels = ScaledWidth * ScaledHeight;
+
+layout (std430, set = 0, binding = 16) writeonly buffer FinalFBBuffer
+{
+    uint FinalFB[];
+};
+
+layout (std430, set = 0, binding = 17) readonly buffer ScaledFBBuffer
+{
+    uint ScaledFB[];
+};
+
+void main()
+{
+    uint dstX = gl_GlobalInvocationID.x;
+    uint dstY = gl_GlobalInvocationID.y;
+    if (dstX >= NativeWidth || dstY >= NativeHeight)
+        return;
+
+    uint dstOffset = dstX + dstY * NativeWidth;
+    if (dstOffset >= FinalFB.length() || ScaledPixels > ScaledFB.length())
+        return;
+
+    uint baseX = dstX * Scale;
+    uint baseY = dstY * Scale;
+
+    uint sumA = 0U;
+    uint sumR = 0U;
+    uint sumG = 0U;
+    uint sumB = 0U;
+    uint rawR = 0U;
+    uint rawG = 0U;
+    uint rawB = 0U;
+
+    for (uint sy = 0U; sy < Scale; ++sy)
+    {
+        uint rowBase = (baseY + sy) * ScaledWidth + baseX;
+        for (uint sx = 0U; sx < Scale; ++sx)
+        {
+            uint c = ScaledFB[rowBase + sx];
+            uint r = c & 0x3FU;
+            uint g = (c >> 8) & 0x3FU;
+            uint b = (c >> 16) & 0x3FU;
+            uint a = (c >> 24) & 0x1FU;
+            rawR += r;
+            rawG += g;
+            rawB += b;
+            sumR += r * a;
+            sumG += g * a;
+            sumB += b * a;
+            sumA += a;
+        }
+    }
+
+    uint sampleCount = Scale * Scale;
+    uint halfSamples = sampleCount >> 1;
+    uint outA = (sumA + halfSamples) / sampleCount;
+    uint outR, outG, outB;
+    if (sumA != 0U)
+    {
+        uint halfA = sumA >> 1;
+        outR = (sumR + halfA) / sumA;
+        outG = (sumG + halfA) / sumA;
+        outB = (sumB + halfA) / sumA;
+    }
+    else
+    {
+        outR = (rawR + halfSamples) / sampleCount;
+        outG = (rawG + halfSamples) / sampleCount;
+        outB = (rawB + halfSamples) / sampleCount;
+    }
+
+    FinalFB[dstOffset] = (outR & 0x3FU) | ((outG & 0x3FU) << 8) | ((outB & 0x3FU) << 16) | ((outA & 0x1FU) << 24);
+}

@@ -1,5 +1,5 @@
-# Script mode helper: bundles the 33 compiled Vulkan 3D compute SPIR-V modules into
-# a single C++17 header exposing global inline constexpr kVulkan3DShaders[33].
+# Script mode helper: bundles the 34 compiled Vulkan 3D compute SPIR-V modules into
+# a single C++17 header exposing global inline constexpr kVulkan3DShaders[34].
 #
 # Usage:
 #   cmake -DSPV_DIR=.../vulkan_shaders/3d -DOUTPUT=.../vulkan_shaders/Vulkan3DShaders.h
@@ -13,8 +13,8 @@ endforeach()
 
 string(REPLACE "," ";" SHADER_STEMS "${MANIFEST}")
 list(LENGTH SHADER_STEMS SHADER_COUNT)
-if (NOT SHADER_COUNT EQUAL 33)
-    message(FATAL_ERROR "EmbedVulkan3DShaders.cmake: expected 33 shaders, got ${SHADER_COUNT}")
+if (NOT SHADER_COUNT EQUAL 34)
+    message(FATAL_ERROR "EmbedVulkan3DShaders.cmake: expected 34 shaders, got ${SHADER_COUNT}")
 endif()
 
 set(DATA_SECTION "")

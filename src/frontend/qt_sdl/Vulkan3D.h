@@ -30,11 +30,14 @@ class GPU3D;
 class Renderer;
 class Renderer3D;
 
+// A valid MELONDS_VULKAN_3D_SCALE overrides the configured scale.
+std::uint32_t Vulkan3DRequestedScale(std::uint32_t configured) noexcept;
+
 // Returns a fully initialized compute renderer with native output, or nullptr.
 // The caller serializes submissions with all other users of the presenter's queue.
 std::unique_ptr<Renderer3D> CreateVulkan3D(GPU3D& gpu, const VulkanDeviceView& view);
-// Explicit scale for tests. Only 2 opts in to supersampling. If unavailable,
-// the factory retries at native resolution before falling back to software.
+// Explicit 1x, 2x, 4x or 8x scale, bypassing the environment. Initialization
+// retries at successively lower scales before falling back to software.
 std::unique_ptr<Renderer3D> CreateVulkan3D(GPU3D& gpu, const VulkanDeviceView& view, std::uint32_t scale);
 
 // Check after RenderFrame, FinishRendering and GetLine. A failed renderer must
@@ -46,12 +49,22 @@ bool Vulkan3DHasFailed(const Renderer3D& renderer) noexcept;
 // and retire all reads before destroying or resetting the renderer.
 bool Vulkan3DOutput(const Renderer3D& renderer, VkDescriptorBufferInfo& output) noexcept;
 
+// Stable descriptor for packed R6 G6 B6 A5 pixels, 256*scale by 192*scale,
+// aliasing the native output at 1x. Available for binding before the first
+// scene. Check Vulkan3DOutput for readiness before reading either buffer.
+bool Vulkan3DScaledOutput(const Renderer3D& renderer, VkDescriptorBufferInfo& output,
+                          std::uint32_t& scale) noexcept;
+
 // Lifetime counters for checking dispatch and cache behavior on the emulation thread.
 struct Vulkan3DStats
 {
     std::uint64_t submitted {}, reused {}, textureHits {}, textureUploads {};
     std::uint64_t captureCopies {}, captureMisses {};
     std::uint32_t scale = 1;
+    std::uint32_t requestedScale = 1;
+    std::uint32_t spanCapacity {}, workTileCapacity {}, peakSpans {}, peakWorkTiles {};
+    // VkDeviceMemory for buffers (including staging), excluding texture images.
+    std::uint64_t bufferBytes {}, peakBufferBytes {};
 };
 bool GetVulkan3DStats(const Renderer3D& renderer, Vulkan3DStats& stats) noexcept;
 

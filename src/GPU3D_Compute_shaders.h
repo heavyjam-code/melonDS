@@ -216,8 +216,27 @@ void EdgeParams_XMajor(bool side, int dx, YSpanSetup span, out int edgelen, out 
     if (negative) startx = xlen - startx;
     if (side) startx = startx - len + 1;
 
+#ifdef VULKAN
+    int ylen = span.Y1 - span.Y0;
+    int startcov = 0;
+    if (xlen > 0 && ylen > 0)
+    {
+        uint numHi, numLo;
+        umulExtended(uint(max(startx, 0)) * 1024U + 0x1FFU, uint(ylen), numHi, numLo);
+        if (numHi == 0U)
+        {
+            uint r;
+            startcov = int(Div(numLo, uint(xlen), r));
+        }
+        else if (numHi < uint(xlen))
+        {
+            startcov = int(Div64_32_32(numHi, numLo, uint(xlen)));
+        }
+    }
+#else
     uint r;
     int startcov = int(Div(uint(((startx << 10) + 0x1FF) * (span.Y1 - span.Y0)), uint(xlen), r));
+#endif
     edgecov = (1<<31) | ((startcov & 0x3FF) << 12) | (span.XCovIncr & 0x3FF);
 }
 
@@ -326,7 +345,11 @@ layout (std430, binding = 7) buffer WorkDescBuffer
 };
 
 const uint WorkDescsUnsortedStart = 0;
+#ifdef VULKAN
+const uint WorkDescsSortedStart = WorkDescsUnsortedStart + MaxWorkTilesU;
+#else
 const uint WorkDescsSortedStart = WorkDescsUnsortedStart+MaxWorkTiles;
+#endif
 
 )"};
 
@@ -390,6 +413,9 @@ const int BinStride = 2048/32;
 const int CoarseBinStride = BinStride/32;
 
 const int MaxVariants = 256;
+#ifdef VULKAN
+const uint RasterWorkGroupStride = 1024U;
+#endif
 
 #ifdef VULKAN
 layout (std140, set = 0, binding = 9) uniform MetaUniform
@@ -642,7 +668,19 @@ uint InterpolateZWBuffer(int z0, int z1, int ifactor)
     if (z0 == z1)
         return z0;
 
-#ifdef Rasterise
+#if defined(VULKAN)
+    uint mulLo, mulHi;
+    if (z0 < z1)
+    {
+        umulExtended(uint(z1 - z0), uint(ifactor), mulHi, mulLo);
+        return uint(z0) + ((mulLo >> uint(YFactorShift)) | (mulHi << (32U - uint(YFactorShift))));
+    }
+    else
+    {
+        umulExtended(uint(z0 - z1), uint((1 << YFactorShift) - ifactor), mulHi, mulLo);
+        return uint(z1) + ((mulLo >> uint(YFactorShift)) | (mulHi << (32U - uint(YFactorShift))));
+    }
+#elif defined(Rasterise)
     // since the precision along x spans is only 8 bit the result will always fit in 32-bit
     if (z0 < z1)
     {
@@ -697,10 +735,11 @@ layout (binding = 0, rgba16ui) uniform readonly uimageBuffer SetupIndices;
 void main()
 {
 #ifdef VULKAN
-    if (gl_GlobalInvocationID.x >= SetupIndices.length() || gl_GlobalInvocationID.x >= XSpanSetups.length())
+    uint index = gl_GlobalInvocationID.x + gl_WorkGroupID.y * 32768U * 32U;
+    if (index >= SetupIndices.length() || index >= XSpanSetups.length())
         return;
 
-    uvec2 packedSetup = SetupIndices[gl_GlobalInvocationID.x];
+    uvec2 packedSetup = SetupIndices[index];
     uvec4 setup = uvec4(
         packedSetup.x & 0xFFFFU,
         packedSetup.x >> 16,
@@ -895,7 +934,11 @@ void main()
         xspan.XRecip = int(Div(1U<<30, uint(xspan.X1 - xspan.X0), r));
     }
 
+#ifdef VULKAN
+    XSpanSetups[index] = xspan;
+#else
     XSpanSetups[gl_GlobalInvocationID.x] = xspan;
+#endif
 }
 
 )";
@@ -909,7 +952,7 @@ void main()
 {
 #ifdef VULKAN
     if (gl_GlobalInvocationID.x < uint(MaxVariants))
-        VariantWorkCount[gl_GlobalInvocationID.x] = uvec4(1U, 1U, 0U, 0U);
+        VariantWorkCount[gl_GlobalInvocationID.x] = uvec4(0U, 1U, 0U, 0U);
     if (gl_GlobalInvocationID.x == 0U)
         SortWorkWorkCount = uvec4(0U, 1U, 1U, 0U);
 #else
@@ -1112,9 +1155,9 @@ void main()
 
 #ifdef VULKAN
             uint workSlot = workOffset + uint(idx);
-            if (workSlot < uint(MaxWorkTiles) && WorkDescsUnsortedStart + workSlot < WorkDescs.length())
+            if (workSlot < MaxWorkTilesU && WorkDescsUnsortedStart + workSlot < WorkDescs.length())
             {
-                if (variantIdx >= 0 && variantIdx < MaxVariants)
+                if (variantIdx >= 0 && uint(variantIdx) < min(NumVariants, uint(MaxVariants)))
                 {
                     uint inVariantOffset = atomicAdd(VariantWorkCount[variantIdx].z, 1U);
                     WorkDescs[WorkDescsUnsortedStart + workSlot] = uvec2(tilePositionCombined, bitfieldInsert(uint(polygonIdx), inVariantOffset, 11, 21));
@@ -1146,12 +1189,23 @@ void main()
 #ifdef VULKAN
     if (gl_GlobalInvocationID.x == 0U)
     {
-        uint totalWork = min(VariantWorkCount[0].w, uint(MaxWorkTiles));
+        uint totalWork = min(VariantWorkCount[0].w, MaxWorkTilesU);
         SortWorkWorkCount = uvec4((totalWork + 31U) / 32U, 1U, 1U, 0U);
-    }
-    if (gl_GlobalInvocationID.x < min(NumVariants, uint(MaxVariants)))
-    {
-        SortedWorkOffset[gl_GlobalInvocationID.x] = atomicAdd(VariantWorkCount[1].w, VariantWorkCount[gl_GlobalInvocationID.x].z);
+
+        uint numVars = min(NumVariants, uint(MaxVariants));
+        uint prefix = 0U;
+        for (uint v = 0U; v < numVars; ++v)
+        {
+            uint count = VariantWorkCount[v].z;
+            SortedWorkOffset[v] = prefix;
+            prefix += count;
+
+            uint gx = (count == 0U) ? 0U : min(count, RasterWorkGroupStride);
+            uint gy = (count == 0U) ? 1U : ((count + RasterWorkGroupStride - 1U) / RasterWorkGroupStride);
+            uint savedW = VariantWorkCount[v].w;
+            VariantWorkCount[v] = uvec4(gx, gy, 1U, savedW);
+        }
+        VariantWorkCount[1].w = prefix;
     }
 #else
     if (gl_GlobalInvocationID.x < NumVariants)
@@ -1179,21 +1233,21 @@ layout (local_size_x = 32) in;
 void main()
 {
 #ifdef VULKAN
-    uint totalWork = min(VariantWorkCount[0].w, uint(MaxWorkTiles));
+    uint totalWork = min(VariantWorkCount[0].w, MaxWorkTilesU);
     if (gl_GlobalInvocationID.x < totalWork && WorkDescsUnsortedStart + gl_GlobalInvocationID.x < WorkDescs.length())
     {
         uvec2 workDesc = WorkDescs[WorkDescsUnsortedStart + gl_GlobalInvocationID.x];
         uint inVariantOffset = bitfieldExtract(workDesc.y, 11, 21);
         uint polygonIdx = bitfieldExtract(workDesc.y, 0, 11);
-        if (inVariantOffset >= uint(MaxWorkTiles) || polygonIdx >= NumPolygons || polygonIdx >= Polygons.length())
+        if (inVariantOffset >= MaxWorkTilesU || polygonIdx >= NumPolygons || polygonIdx >= Polygons.length())
             return;
 
         int variantIdx = Polygons[polygonIdx].Variant;
-        if (variantIdx < 0 || variantIdx >= MaxVariants)
+        if (variantIdx < 0 || uint(variantIdx) >= min(NumVariants, uint(MaxVariants)))
             return;
 
         uint sortedIndex = SortedWorkOffset[variantIdx] + inVariantOffset;
-        if (sortedIndex < uint(MaxWorkTiles) && WorkDescsSortedStart + sortedIndex < WorkDescs.length())
+        if (sortedIndex < MaxWorkTilesU && WorkDescsSortedStart + sortedIndex < WorkDescs.length())
         {
             WorkDescs[WorkDescsSortedStart + sortedIndex] = uvec2(workDesc.x, bitfieldInsert(workDesc.y, gl_GlobalInvocationID.x, 11, 21));
         }
@@ -1251,22 +1305,29 @@ layout (location = 3) uniform float CaptureYOffset;
 void main()
 {
 #ifdef VULKAN
-    if (CurVariant >= uint(MaxVariants) || gl_WorkGroupID.z >= uint(MaxWorkTiles))
+    uint numVars = min(NumVariants, uint(MaxVariants));
+    if (CurVariant >= numVars)
         return;
-    uint sortedSlot = SortedWorkOffset[CurVariant] + gl_WorkGroupID.z;
-    if (sortedSlot >= uint(MaxWorkTiles) || WorkDescsSortedStart + sortedSlot >= WorkDescs.length())
+    uint variantStart = SortedWorkOffset[CurVariant];
+    uint variantEnd = (CurVariant + 1U < numVars) ? SortedWorkOffset[CurVariant + 1U] : VariantWorkCount[1].w;
+    uint variantCount = (variantEnd > variantStart) ? (variantEnd - variantStart) : 0U;
+    uint variantWorkIdx = gl_WorkGroupID.y * RasterWorkGroupStride + gl_WorkGroupID.x;
+    if (variantWorkIdx >= variantCount)
+        return;
+    uint sortedSlot = variantStart + variantWorkIdx;
+    if (sortedSlot >= MaxWorkTilesU || WorkDescsSortedStart + sortedSlot >= WorkDescs.length())
         return;
     uvec2 workDesc = WorkDescs[WorkDescsSortedStart + sortedSlot];
     uint polygonIdx = bitfieldExtract(workDesc.y, 0, 11);
     uint workIdx = bitfieldExtract(workDesc.y, 11, 21);
-    if (polygonIdx >= NumPolygons || polygonIdx >= Polygons.length() || workIdx >= uint(MaxWorkTiles))
+    if (polygonIdx >= NumPolygons || polygonIdx >= Polygons.length() || workIdx >= MaxWorkTilesU)
         return;
     Polygon polygon = Polygons[polygonIdx];
     ivec2 position = ivec2(bitfieldExtract(workDesc.x, 0, 16), bitfieldExtract(workDesc.x, 16, 16)) + ivec2(gl_LocalInvocationID.xy);
-    int tileOffset = int(workIdx) * TileSize * TileSize + TileSize * int(gl_LocalInvocationID.y) + int(gl_LocalInvocationID.x);
-    if (uint(tileOffset) >= ColorTiles.length() || uint(tileOffset) >= DepthTiles.length()
+    uint tileOffset = workIdx * uint(TileSize * TileSize) + uint(TileSize) * gl_LocalInvocationID.y + gl_LocalInvocationID.x;
+    if (tileOffset >= ColorTiles.length() || tileOffset >= DepthTiles.length()
 #ifndef ShadowMask
-        || uint(tileOffset) >= AttrTiles.length()
+        || tileOffset >= AttrTiles.length()
 #endif
         )
         return;
@@ -1567,13 +1628,13 @@ void ProcessCoarseMask(int linearTile, uint coarseMask, uint coarseOffset,
             fineMask &= ~(1U << fineIdx);
 
 #ifdef VULKAN
-            if (workIdx >= uint(MaxWorkTiles))
+            if (workIdx >= MaxWorkTilesU)
                 break;
-#endif
-            uint pixelindex = tileInnerOffset + workIdx * TileSize * TileSize;
-#ifdef VULKAN
+            uint pixelindex = uint(tileInnerOffset) + workIdx * uint(TileSize * TileSize);
             if (pixelindex >= ColorTiles.length() || pixelindex >= DepthTiles.length() || pixelindex >= AttrTiles.length())
                 break;
+#else
+            uint pixelindex = tileInnerOffset + workIdx * TileSize * TileSize;
 #endif
             uint tileColor = ColorTiles[pixelindex];
             workIdx++;
@@ -1756,10 +1817,16 @@ void main()
     uvec2 attr = uvec2(ClearAttr, 0U);
     if ((DispCnt & (1<<14)) != 0U)
     {
+#ifdef VULKAN
+        ivec2 cbPos = (ivec2(gl_GlobalInvocationID.xy / Scale) + ivec2(ClearBitmapOffset * 256.0 + 0.5)) & 255;
+        color = uvec2(texelFetch(ClearBitmapColor, cbPos, 0).r, 0U);
+        depth = uvec2(texelFetch(ClearBitmapDepth, cbPos, 0).r, 0U);
+#else
         float scale = 1.0 / ScreenWidth;
         vec2 pos = (vec2(gl_GlobalInvocationID.xy) * scale) + ClearBitmapOffset;
         color = uvec2(texture(ClearBitmapColor, pos).r, 0U);
         depth = uvec2(texture(ClearBitmapDepth, pos).r, 0U);
+#endif
         attr.x = (attr.x & ~0x8000U) | ((depth.x >> 9) & 0x8000U);
         depth.x &= 0xFFFFFFU;
     }
@@ -1799,6 +1866,10 @@ layout (local_size_x = 32) in;
 layout (std430, set = 0, binding = 16) writeonly buffer FinalFBBuffer
 {
     uint FinalFB[];
+};
+layout (std430, set = 0, binding = 17) writeonly buffer ScaledFBBuffer
+{
+    uint ScaledFB[];
 };
 #else
 layout (binding = 0, rgba8) writeonly uniform image2D FinalFB;
@@ -1965,70 +2036,24 @@ void main()
 {
     uint dstX = gl_GlobalInvocationID.x;
     uint dstY = gl_GlobalInvocationID.y;
-    if (dstX >= 256U || dstY >= 192U)
+    if (dstX >= uint(ScreenWidth) || dstY >= uint(ScreenHeight))
         return;
 
-    uint dstOffset = dstX + dstY * 256U;
-    if (dstOffset >= FinalFB.length() || ResultAttrStart + uint(FramebufferStride) * 2U > ResultValue.length())
+    if (ResultAttrStart + uint(FramebufferStride) * 2U > ResultValue.length())
         return;
 
+    uint dstOffset = dstX + dstY * uint(ScreenWidth);
+    uint sampleColor = EvaluateFinalSample(int(dstX), int(dstY));
     if (Scale == 1U)
     {
-        FinalFB[dstOffset] = EvaluateFinalSample(int(dstX), int(dstY));
-        return;
-    }
-
-    // 2x2 supersample resolve (512x384 -> 256x192 native packed R6G6B6A5)
-    int baseX = int(dstX << 1);
-    int baseY = int(dstY << 1);
-    uint samples[4] = uint[4](
-        EvaluateFinalSample(baseX + 0, baseY + 0),
-        EvaluateFinalSample(baseX + 1, baseY + 0),
-        EvaluateFinalSample(baseX + 0, baseY + 1),
-        EvaluateFinalSample(baseX + 1, baseY + 1)
-    );
-
-    uint sumA = 0U;
-    uint sumR = 0U;
-    uint sumG = 0U;
-    uint sumB = 0U;
-    uint rawR = 0U;
-    uint rawG = 0U;
-    uint rawB = 0U;
-
-    for (int i = 0; i < 4; ++i)
-    {
-        uint c = samples[i];
-        uint r = c & 0x3FU;
-        uint g = (c >> 8) & 0x3FU;
-        uint b = (c >> 16) & 0x3FU;
-        uint a = (c >> 24) & 0x1FU;
-        rawR += r;
-        rawG += g;
-        rawB += b;
-        sumR += r * a;
-        sumG += g * a;
-        sumB += b * a;
-        sumA += a;
-    }
-
-    uint outR, outG, outB;
-    uint outA = (sumA + 2U) >> 2;
-    if (sumA != 0U)
-    {
-        uint halfA = sumA >> 1;
-        outR = (sumR + halfA) / sumA;
-        outG = (sumG + halfA) / sumA;
-        outB = (sumB + halfA) / sumA;
+        if (dstOffset < FinalFB.length())
+            FinalFB[dstOffset] = sampleColor;
     }
     else
     {
-        outR = (rawR + 2U) >> 2;
-        outG = (rawG + 2U) >> 2;
-        outB = (rawB + 2U) >> 2;
+        if (dstOffset < ScaledFB.length())
+            ScaledFB[dstOffset] = sampleColor;
     }
-
-    FinalFB[dstOffset] = (outR & 0x3FU) | ((outG & 0x3FU) << 8) | ((outB & 0x3FU) << 16) | ((outA & 0x1FU) << 24);
 }
 #else
 void main()

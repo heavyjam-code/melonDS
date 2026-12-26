@@ -52,6 +52,8 @@ void Rectangle(GPU3D& gpu, u32 index, int x, int y, int width, int height,
         poly.Vertices[j] = &v;
         v.FinalPosition[0] = x + (j >= 2 ? width : 0);
         v.FinalPosition[1] = y + (j == 1 || j == 2 ? height : 0);
+        v.HiresPosition[0] = v.FinalPosition[0] * 16;
+        v.HiresPosition[1] = v.FinalPosition[1] * 16;
         v.TexCoords[0] = j >= 2 ? width * 16 : 0;
         v.TexCoords[1] = j == 1 || j == 2 ? height * 16 : 0;
         for (u32 component = 0; component < 3; ++component)
@@ -107,7 +109,11 @@ bool TestVulkan3D(const VulkanDeviceView& view)
     }
     Vulkan3DSetCaptureSource(*renderer, *parent, RejectCapture);
     VkDescriptorBufferInfo output {};
-    if (Vulkan3DOutput(*renderer, output))
+    VkDescriptorBufferInfo scaled {};
+    u32 outputScale = 0;
+    constexpr VkDeviceSize NativeBytes = 256 * 192 * sizeof(u32);
+    if (Vulkan3DOutput(*renderer, output) || !Vulkan3DScaledOutput(*renderer, scaled, outputScale) ||
+        !scaled.buffer || scaled.offset || scaled.range != NativeBytes || outputScale != 1)
         return false;
 
     unsigned checked = 0, failed = 0;
@@ -116,7 +122,7 @@ bool TestVulkan3D(const VulkanDeviceView& view)
         renderer->RenderFrame();
         renderer->FinishRendering();
         if (Vulkan3DHasFailed(*renderer) || !Vulkan3DOutput(*renderer, output) ||
-            !output.buffer || output.offset != 0 || output.range != 256 * 192 * sizeof(u32))
+            !output.buffer || output.offset != 0 || output.range != NativeBytes)
         {
             std::fprintf(stderr, "No valid Vulkan scene for %s.\n", name);
             ++failed;
@@ -148,6 +154,8 @@ bool TestVulkan3D(const VulkanDeviceView& view)
     scene.RenderClearAttr1 = 0x1F03E0;
     scene.RenderClearAttr2 = 0x7FFF;
     compare("empty");
+    if (scaled.buffer != output.buffer)
+        return false;
     Rectangle(scene, 0, 0, 0, 256, 192, 0x003F, 31, 500);
     compare("full-screen");
     Rectangle(scene, 1, 100, 30, 40, 39, 0x3F0000, 31, 400);
@@ -293,10 +301,15 @@ bool TestVulkan3D(const VulkanDeviceView& view)
         return false;
     if (stats.scale != 2)
     {
-        std::puts("SKIP 2x comparisons, device fell back to native allocation.");
-        return failed == 0;
+        std::fprintf(stderr, "2x renderer unexpectedly used %ux.\n", stats.scale);
+        return false;
     }
+    if (!Vulkan3DScaledOutput(*renderer, scaled, outputScale) || !scaled.buffer || scaled.offset ||
+        scaled.range != 4 * NativeBytes || outputScale != 2)
+        return false;
     compare("2x clear");
+    if (scaled.buffer == output.buffer)
+        return false;
     Rectangle(scene, 0, 30, 20, 120, 120, 0x3F, 31, 500);
     compare("2x solid rectangle");
     scene.RenderXPos = 511;

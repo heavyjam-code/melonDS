@@ -79,6 +79,8 @@ static void CheckSpans()
         polygon.FinalW[i] = 0x100;
         vertices[i].FinalPosition[0] = i >= 2 ? 256 : 0;
         vertices[i].FinalPosition[1] = i == 1 || i == 2 ? 192 : 0;
+        vertices[i].HiresPosition[0] = vertices[i].FinalPosition[0] * 16;
+        vertices[i].HiresPosition[1] = vertices[i].FinalPosition[1] * 16;
     }
 
     for (u32 i = 0; i < MaxPolygons; ++i)
@@ -100,19 +102,22 @@ static void CheckSpans()
     RenderPolygon rp {};
     CHECK(!builder.Add(polygon, 0, rp));
 
-    // At 2x every polygon has twice as many interpolation rows. Edge
-    // coordinates use the same DS rounding at the larger raster size.
-    indices.resize(2 * MaxIndices);
-    builder = {spans.data(), indices.data(), 2};
-    for (u32 i = 0; i < MaxPolygons; ++i)
+    // Every polygon has Scale times as many interpolation rows and the
+    // packed setup still reaches the last scaled row at maximum capacity.
+    for (u32 scale : {2u, 4u, 8u})
     {
-        CHECK(builder.Add(polygon, i, rp));
-        CHECK(rp.FirstXSpan == i * 2 * Height && rp.YBot == 2 * Height);
-        CHECK(rp.XMin == 0 && rp.XMax == 511);
-        CHECK((indices[builder.NumIndices - 1].SpanRY >> 16) == 383);
+        indices.resize(scale * MaxIndices);
+        builder = {spans.data(), indices.data(), s32(scale)};
+        for (u32 i = 0; i < MaxPolygons; ++i)
+        {
+            CHECK(builder.Add(polygon, i, rp));
+            CHECK(rp.FirstXSpan == i * scale * Height && rp.YBot == scale * Height);
+            CHECK(rp.XMin == 0 && rp.XMax == scale * Width - 1);
+            CHECK((indices[builder.NumIndices - 1].SpanRY >> 16) == scale * Height - 1);
+        }
+        CHECK(builder.NumIndices == MaxIndices * scale);
+        CHECK(!builder.Add(polygon, 0, rp));
     }
-    CHECK(builder.NumIndices == MaxIndices * 2);
-    CHECK(!builder.Add(polygon, 0, rp));
 
     builder = {spans.data(), indices.data()};
     std::swap(polygon.Vertices[1], polygon.Vertices[3]);

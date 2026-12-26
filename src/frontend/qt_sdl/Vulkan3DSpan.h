@@ -33,6 +33,11 @@ constexpr u32 MaxIndices = MaxPolygons * Height;
 // Two starting edges and at most one change per vertex on the two chains.
 constexpr u32 MaxYSpans = MaxPolygons * 12;
 
+constexpr bool IsValidScale(u32 scale)
+{
+    return scale == 1 || scale == 2 || scale == 4 || scale == 8;
+}
+
 inline u32 RGB6(u32 color)
 {
     const u32 r = (color << 1) & 0x3E;
@@ -143,9 +148,12 @@ inline void SetupAttrs(SpanSetupY* span, const Polygon* poly, int from, int to)
     span->TexcoordV1 = poly->Vertices[to]->TexCoords[1];
 }
 
-inline void SetupYSpanDummy(RenderPolygon* rp, SpanSetupY* span, const Polygon* poly, int vertex, int side, s32 scale)
+using Positions = s32[10][2];
+
+inline void SetupYSpanDummy(RenderPolygon* rp, SpanSetupY* span, const Polygon* poly, int vertex, int side,
+                            const Positions& positions)
 {
-    s32 x0 = poly->Vertices[vertex]->FinalPosition[0] * scale;
+    s32 x0 = positions[vertex][0];
     if (side)
     {
         span->DxInitial = -0x40000;
@@ -159,7 +167,7 @@ inline void SetupYSpanDummy(RenderPolygon* rp, SpanSetupY* span, const Polygon* 
     span->X0 = span->X1 = x0;
     span->XMin = x0;
     span->XMax = x0;
-    span->Y0 = span->Y1 = poly->Vertices[vertex]->FinalPosition[1] * scale;
+    span->Y0 = span->Y1 = positions[vertex][1];
 
     if (span->XMin < rp->XMin)
     {
@@ -185,12 +193,13 @@ inline void SetupYSpanDummy(RenderPolygon* rp, SpanSetupY* span, const Polygon* 
     SetupAttrs(span, poly, vertex, vertex);
 }
 
-inline void SetupYSpan(RenderPolygon* rp, SpanSetupY* span, const Polygon* poly, int from, int to, int side, s32 scale)
+inline void SetupYSpan(RenderPolygon* rp, SpanSetupY* span, const Polygon* poly, int from, int to, int side,
+                       const Positions& positions)
 {
-    span->X0 = poly->Vertices[from]->FinalPosition[0] * scale;
-    span->X1 = poly->Vertices[to]->FinalPosition[0] * scale;
-    span->Y0 = poly->Vertices[from]->FinalPosition[1] * scale;
-    span->Y1 = poly->Vertices[to]->FinalPosition[1] * scale;
+    span->X0 = positions[from][0];
+    span->X1 = positions[to][0];
+    span->Y0 = positions[from][1];
+    span->Y1 = positions[to][1];
 
     SetupAttrs(span, poly, from, to);
 
@@ -337,11 +346,12 @@ struct Builder
     s32 Scale = 1;
     u32 NumSpans = 0;
     u32 NumIndices = 0;
+    u32 IndexCapacity = MaxIndices * Scale;
 
     bool Add(const Polygon& poly, u32 index, RenderPolygon& rp)
     {
         const u32 n = poly.NumVertices;
-        if ((Scale != 1 && Scale != 2) || n < 2 || n > 10 || poly.VTop >= n ||
+        if (!IsValidScale(Scale) || n < 2 || n > 10 || poly.VTop >= n ||
             poly.VBottom >= n || index >= MaxPolygons)
             return false;
 
@@ -349,25 +359,48 @@ struct Builder
         rp.Attr = poly.Attr;
         rp.XMin = Width * Scale;
         rp.XMax = 0;
-        rp.YTop = Height * Scale;
-        rp.YBot = 0;
+        Positions positions;
         for (u32 i = 0; i < n; ++i)
         {
             if (!poly.Vertices[i])
                 return false;
-            const auto* pos = poly.Vertices[i]->FinalPosition;
-            if (u32(pos[0]) > 511 || u32(pos[1]) > Height)
+            const auto& v = *poly.Vertices[i];
+            if (u32(v.FinalPosition[0]) > 511 || u32(v.FinalPosition[1]) > Height)
                 return false;
-            rp.YTop = std::min(rp.YTop, pos[1] * Scale);
-            rp.YBot = std::max(rp.YBot, pos[1] * Scale);
+            if (Scale == 1)
+            {
+                positions[i][0] = v.FinalPosition[0];
+                positions[i][1] = v.FinalPosition[1];
+            }
+            else
+            {
+                // Use the same four fractional viewport bits as GL Compute.
+                if (u32(v.HiresPosition[0]) > 0x1FFF || u32(v.HiresPosition[1]) > 0xFFF)
+                    return false;
+                positions[i][0] = (v.HiresPosition[0] * Scale) >> 4;
+                positions[i][1] = (v.HiresPosition[1] * Scale) >> 4;
+            }
         }
+
+        // Native ties can separate at higher precision. Keep the DS-selected
+        // endpoints on ties, but walk from the actual highest to lowest row.
+        u32 top = poly.VTop, bottom = poly.VBottom;
+        for (u32 i = 0; i < n; ++i)
+        {
+            if (positions[i][1] < positions[top][1]) top = i;
+            if (positions[i][1] > positions[bottom][1]) bottom = i;
+        }
+        // A vertex on native row 192 can have a fractional component. Clip
+        // the emitted rows only, retaining the original slope and attributes.
+        rp.YTop = std::min<s32>(positions[top][1], Height * Scale);
+        rp.YBot = std::min<s32>(positions[bottom][1], Height * Scale);
 
         u32 span[2] {};
         const auto emit = [&](u32 y) {
             Indices[NumIndices++] = {index | (span[0] << 16), span[1] | (y << 16)};
         };
         const u32 lines = std::max(1, rp.YBot - rp.YTop);
-        if (NumIndices + lines > MaxIndices * Scale || NumSpans + n + 2 > MaxYSpans)
+        if (NumIndices + lines > IndexCapacity || NumSpans + n + 2 > MaxYSpans)
             return false;
 
         if (rp.YTop == rp.YBot)
@@ -376,29 +409,29 @@ struct Builder
             u32 left = 0, right = 0;
             for (u32 i : {1u, n - 1})
             {
-                if (poly.Vertices[i]->FinalPosition[0] < poly.Vertices[left]->FinalPosition[0])
+                if (positions[i][0] < positions[left][0])
                     left = i;
-                if (poly.Vertices[i]->FinalPosition[0] > poly.Vertices[right]->FinalPosition[0])
+                if (positions[i][0] > positions[right][0])
                     right = i;
             }
             span[0] = NumSpans++;
             span[1] = NumSpans++;
-            SetupYSpanDummy(&rp, &Spans[span[0]], &poly, left, 0, Scale);
-            SetupYSpanDummy(&rp, &Spans[span[1]], &poly, right, 1, Scale);
+            SetupYSpanDummy(&rp, &Spans[span[0]], &poly, left, 0, positions);
+            SetupYSpanDummy(&rp, &Spans[span[1]], &poly, right, 1, positions);
             emit(rp.YTop);
             return true;
         }
 
         // Walk the two chains in opposite directions and skip horizontal
-        // edges before emitting each row. VBottom ends both walks.
-        u32 current[2] = {poly.VTop, poly.VTop};
+        // edges before emitting each row. The bottom vertex ends both walks.
+        u32 current[2] = {top, top};
         u32 next[2] {};
         const auto advance = [&](u32 i, int side) {
             return (i + (poly.FacingView != bool(side) ? 1 : n - 1)) % n;
         };
         const auto setup = [&](int side) {
             span[side] = NumSpans++;
-            SetupYSpan(&rp, &Spans[span[side]], &poly, current[side], next[side], side, Scale);
+            SetupYSpan(&rp, &Spans[span[side]], &poly, current[side], next[side], side, positions);
         };
         for (int side = 0; side < 2; ++side)
         {
@@ -410,7 +443,7 @@ struct Builder
             for (int side = 0; side < 2; ++side)
             {
                 const u32 previous = current[side];
-                while (current[side] != poly.VBottom && y >= poly.Vertices[next[side]]->FinalPosition[1] * Scale)
+                while (current[side] != bottom && y >= positions[next[side]][1])
                 {
                     current[side] = next[side];
                     next[side] = advance(current[side], side);
