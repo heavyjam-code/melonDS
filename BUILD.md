@@ -54,6 +54,31 @@
 
 If everything went well, melonDS should now be in the `build` folder. For dynamic builds, you may need to run melonDS from the MSYS2 terminal in order for it to find the required DLLs.
 
+### Experimental Vulkan display
+
+On Windows, the Vulkan build option defaults to off. In an MSYS2 terminal
+with the dynamic-build dependencies above, install Vulkan headers and the
+shader compiler, then configure and build:
+
+```bash
+pacman -S "${MINGW_PACKAGE_PREFIX}-vulkan-headers" "${MINGW_PACKAGE_PREFIX}-shaderc"
+cmake -B build-vulkan -DENABLE_VULKAN=ON
+cmake --build build-vulkan
+```
+
+The Vulkan SDK is also supported. Set `VULKAN_SDK` before running CMake so it
+can find the headers and `glslc`, `glslangValidator` or `glslang`. A Vulkan
+1.3 device is required at runtime. In **Config → Video settings**, select
+**Software** and **Vulkan (experimental)**. Enable additional experiments
+individually in the same dialog. Vulkan compute 3D requires Vulkan 2D and
+defaults to native resolution. For optional 2× 3D supersampling, set
+`MELONDS_VULKAN_3D_SCALE=2` before launch. Use the default 1× scale when
+checking exact guest capture data. [Vulkan setup and tests](VULKAN_RENDERER_PLAN.md#try-the-vulkan-backend)
+
+The optional offscreen renderer test also needs the Vulkan import library.
+Configure with `-DENABLE_VULKAN=ON -DENABLE_VULKAN_2D_TESTS=ON` and build
+`vulkan-2d-test` explicitly. [Verification scope](VULKAN_RENDERER_PLAN.md#verification-to-date)
+
 ## macOS
 1. Install the [Homebrew Package Manager](https://brew.sh)
 2. Install dependencies: `brew install git pkg-config cmake sdl2 qt@6 libarchive enet zstd faad2`
