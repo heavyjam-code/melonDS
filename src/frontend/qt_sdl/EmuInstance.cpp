@@ -495,19 +495,24 @@ bool EmuInstance::prepareVideoFrame()
     return ready && numWindows == 1;
 }
 
-bool EmuInstance::presentEarly()
+EmuInstance::EarlyPresent EmuInstance::presentEarly(bool skipDuplicates)
 {
     DrawGuard guard(*this);
-    if (!guard || numWindows != 1 || !mainWindow || !mainWindow->vulkanPanel) return false;
-    return mainWindow->vulkanPanel->presentFrame() == VulkanPresenter::Result::Presented;
+    if (!guard || numWindows != 1 || !mainWindow || !mainWindow->vulkanPanel) return EarlyPresent::Retry;
+    auto& panel = *mainWindow->vulkanPanel;
+    if (skipDuplicates && panel.skipDuplicateFrame()) return EarlyPresent::Duplicate;
+    return panel.presentFrame() == VulkanPresenter::Result::Presented ? EarlyPresent::Presented : EarlyPresent::Retry;
 }
 #endif
 
-void EmuInstance::drawScreen()
+void EmuInstance::drawScreen([[maybe_unused]] bool skipDuplicates)
 {
 #ifdef VULKAN_ENABLED
     DrawGuard guard(*this);
     if (!guard) return;
+    if (skipDuplicates && numWindows == 1 && mainWindow && mainWindow->vulkanPanel
+        && mainWindow->vulkanPanel->skipDuplicateFrame())
+        return;
     ScreenPanelVulkan* panels[kMaxWindows];
     size_t count = 0;
 #endif

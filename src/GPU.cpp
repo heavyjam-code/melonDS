@@ -389,6 +389,12 @@ bool GPU::GetDrawingSoftwareFrame(SoftwareFrame& frame) const noexcept
     return true;
 }
 
+bool GPU::GetFrameContent(FrameContent& content) const noexcept
+{
+    content = Content;
+    return ContentLatched && GetPresentationFrameId();
+}
+
 void GPU::SetFrameReadyCallback(FrameReadyCallback callback, void* userdata) noexcept
 {
     FrameReady = callback;
@@ -401,6 +407,7 @@ void GPU::InvalidateSoftwareFrame() noexcept
     SetFrameReadyCallback(nullptr, nullptr);
     FrameProgress.Invalidate();
     FrameCaptureActive = false;
+    ContentLatched = false;
 }
 
 bool GPU::CanPublishSoftwareFrame() const noexcept
@@ -1265,6 +1272,8 @@ void GPU::DisplayFIFO(u32 x) noexcept
 void GPU::StartFrame() noexcept
 {
     FrameProgress.Begin(FrameReady && CanPublishSoftwareFrame());
+    Content = {};
+    ContentLatched = false;
 
     ScreensEnabled = !!(NDS.PowerControl9 & (1<<0));
 
@@ -1297,6 +1306,9 @@ void GPU::StartHBlank(u32 line) noexcept
             Rend->DrawScanline(line);
             if (FrameReady)
                 FrameProgress.DrawnScanline(line, VCount);
+            if (ScreensEnabled && GPU2D_A.Enabled && !GPU2D_A.ForcedBlank && (GPU2D_A.LayerEnable & 1)
+                && (GPU2D_A.DispCnt & 0x30008) == 0x10008)
+                Content.Screens3D |= ScreenSwap ? 1 : 2;
         }
         if (line < 191)
             Rend->DrawSprites(line+1);
@@ -1348,6 +1360,7 @@ void GPU::FinishFrame(u32 lines) noexcept
 void GPU::BlankFrame() noexcept
 {
     SetFrameReadyCallback(nullptr, nullptr);
+    ContentLatched = false; // still describes the last frame before sleeping
 
     /*int backbuf = FrontBuffer ? 0 : 1;
     int fbsize;
@@ -1455,6 +1468,9 @@ void GPU::StartScanline(u32 line) noexcept
         NDS.CheckDMAs(1, 0x11);
 
         GPU3D.VBlank();
+
+        Content.SceneFollows = GPU3D.GeometryEnabled && GPU3D.RenderingEnabled && !GPU3D.RenderFrameIdentical;
+        ContentLatched = line == 192;
 
         Rend->VBlank();
 

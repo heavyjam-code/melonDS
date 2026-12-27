@@ -91,6 +91,7 @@ void ScreenPanelVulkan::refreshScene()
     // including translation, for the swapchain's physical pixel coordinates.
     auto next = std::make_shared<Scene>();
     const qreal ratio = devicePixelRatioF();
+    next->revision = ++sceneRevision;
     next->width = qRound(width() * ratio);
     next->height = qRound(height() * ratio);
     next->ratio = static_cast<float>(ratio);
@@ -138,6 +139,59 @@ bool ScreenPanelVulkan::prepareFrame()
     if (result == VulkanPresenter::Result::Failed)
         requestFallback();
     return result == VulkanPresenter::Result::Presented;
+}
+
+// The versions have to describe the same contents which buildLayers() is going to use.
+bool ScreenPanelVulkan::getContentVersions(DuplicateFramePolicy::Frame& frame)
+{
+    auto& gpu = emuInstance->getNDS()->GPU;
+    FrameContent content;
+    if (!gpu.GetFrameContent(content))
+        return false;
+    frame.live3D = content.Screens3D;
+    frame.sceneFollows = content.SceneFollows;
+
+    VulkanFrameSource source;
+    if (GetVulkanFrameSource(gpu.GetRenderer(), source) && presenter->accepts(source))
+        return GetVulkanContentVersions(gpu.GetRenderer(), frame.screens);
+
+    SoftwareFrame pixels;
+    if (!(gpu.IsPublishingDrawingFrame() ? gpu.GetDrawingSoftwareFrame(pixels) : gpu.GetSoftwareFrame(pixels)))
+        return false;
+    for (unsigned i = 0; i < 2; i++)
+    {
+        if (frame.visible & (1u << i))
+            frame.screens[i] = pixelVersions.Update(i, pixels.planes[i], SoftwareFrame::StrideBytes * SoftwareFrame::Height);
+    }
+    return true;
+}
+
+bool ScreenPanelVulkan::skipDuplicateFrame()
+{
+    DuplicateFramePolicy::Frame frame;
+    {
+        QMutexLocker lock(&sceneMutex);
+        if (!scene) return false;
+        frame.window = scene->revision;
+        for (const auto& screen : scene->screens)
+            frame.visible |= 1u << screen.plane;
+    }
+    if (failed || !emuInstance->emuIsActive() || !getContentVersions(frame))
+        return false;
+    frame.force = presenter->needsPresent();
+
+    const auto decision = duplicates.Consider(frame);
+    if (LatencyTrace::Enabled())
+    {
+        const auto frameID = emuInstance->getNDS()->GPU.GetPresentationFrameId();
+        LatencyTrace::Mark("vk.duplicate.checked", duplicates.ChangedScreens() | (frame.live3D << 2)
+                           | (frame.sceneFollows ? 16 : 0) | (frame.force ? 32 : 0));
+        if (decision == DuplicateFramePolicy::Decision::Duplicate)
+            LatencyTrace::Mark("vk.duplicate.skipped", frameID);
+        else if (decision == DuplicateFramePolicy::Decision::Deferred)
+            LatencyTrace::Mark("vk.duplicate.deferred", frameID);
+    }
+    return decision != DuplicateFramePolicy::Decision::Present;
 }
 
 bool ScreenPanelVulkan::buildLayers(VulkanPresenter::BatchItem& item)
@@ -236,7 +290,11 @@ void ScreenPanelVulkan::reportPixelFallback(bool rejected)
 VulkanPresenter::Result ScreenPanelVulkan::presentFrame()
 {
     VulkanPresenter::BatchItem item;
-    if (!buildLayers(item)) return VulkanPresenter::Result::Skipped;
+    if (!buildLayers(item))
+    {
+        duplicates.Finish(false);
+        return VulkanPresenter::Result::Skipped;
+    }
     const auto result = presenter->present(item.width, item.height, item.layers, item.count);
     finishPresent(result);
     return result;
@@ -261,6 +319,8 @@ void ScreenPanelVulkan::presentWindows(ScreenPanelVulkan** panels, size_t count)
     {
         if (panels[i]->buildLayers(items[ready]))
             panels[ready++] = panels[i];
+        else
+            panels[i]->duplicates.Finish(false);
     }
     if (!ready) return;
 
@@ -284,6 +344,7 @@ void ScreenPanelVulkan::finishPresent(VulkanPresenter::Result result)
     layers.clear();
     submittedSource = {};
     submittedScene.reset();
+    duplicates.Finish(result == VulkanPresenter::Result::Presented);
     if (LatencyTrace::Enabled())
     {
         const int window = mainWindow->getWindowID();

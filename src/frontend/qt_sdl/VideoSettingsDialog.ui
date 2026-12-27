@@ -52,7 +52,17 @@
         </property>
        </widget>
       </item>
-      <item row="2" column="0">
+      <item row="2" column="0" colspan="2">
+       <widget class="QCheckBox" name="cbVulkanSkipDuplicateFrames">
+        <property name="text">
+         <string>Skip duplicate frame display</string>
+        </property>
+        <property name="toolTip">
+         <string>Skip repeated frames to help driver frame generation in 30 FPS games. When only the other screen changes, its update may wait one emulated frame. Emulation speed stays the same.</string>
+        </property>
+       </widget>
+      </item>
+      <item row="3" column="0">
        <widget class="QCheckBox" name="cbVulkan2D">
         <property name="text">
          <string>Vulkan 2D</string>
@@ -62,7 +72,7 @@
         </property>
        </widget>
       </item>
-      <item row="3" column="0">
+      <item row="4" column="0">
        <widget class="QCheckBox" name="cbVulkan3D">
         <property name="text">
          <string>Vulkan compute 3D</string>
@@ -72,7 +82,7 @@
         </property>
        </widget>
       </item>
-      <item row="4" column="0">
+      <item row="5" column="0">
        <widget class="QLabel" name="lblVulkanResolution">
         <property name="text">
          <string>Internal 3D resolution:</string>
@@ -82,7 +92,7 @@
         </property>
        </widget>
       </item>
-      <item row="4" column="1">
+      <item row="5" column="1">
        <widget class="QComboBox" name="cbxVulkanResolution">
         <property name="toolTip">
          <string>Increase internal Vulkan 3D resolution. Higher settings need more GPU memory and may fall back to a lower resolution.</string>
@@ -291,6 +301,7 @@
   <tabstop>cbxComputeHiResCoords</tabstop>
   <tabstop>cbVulkanEarlyPresent</tabstop>
   <tabstop>cbVulkanFramePacing</tabstop>
+  <tabstop>cbVulkanSkipDuplicateFrames</tabstop>
   <tabstop>cbVulkan2D</tabstop>
   <tabstop>cbVulkan3D</tabstop>
   <tabstop>cbxVulkanResolution</tabstop>

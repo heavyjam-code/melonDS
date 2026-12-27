@@ -47,4 +47,13 @@ bool GetVulkan3DStats(const Renderer& renderer, Vulkan3DStats& stats) noexcept;
 // A sealed pair on the presenter's queue. Fall back to the CPU view if the
 // current frame is incomplete, belongs to another backend or cannot be shared.
 bool GetVulkanFrameSource(const Renderer& renderer, VulkanFrameSource& frame) noexcept;
+
+// Compare the inputs of each frame with the previous one, for GetVulkanContentVersions.
+// Off by default. Takes effect with the next frame, and does nothing for other renderers.
+void SetVulkanChangeTracking(Renderer& renderer, bool enabled) noexcept;
+
+// What the top and bottom layers of GetVulkanFrameSource show, see ContentVersion. This is
+// known as soon as the pair is sealed, before the GPU has drawn it. Returns false if it
+// isn't known for this frame, which could then show anything.
+bool GetVulkanContentVersions(const Renderer& renderer, std::uint64_t (&versions)[2]) noexcept;
 }

@@ -116,6 +116,7 @@ VideoSettingsDialog::VideoSettingsDialog(QWidget* parent) : QDialog(parent), ui(
     };
     bindVulkanOption(ui->cbVulkanEarlyPresent, "Screen.VulkanEarlyPresent", oldVulkanEarlyPresent);
     bindVulkanOption(ui->cbVulkanFramePacing, "Screen.VulkanFramePacing", oldVulkanFramePacing);
+    bindVulkanOption(ui->cbVulkanSkipDuplicateFrames, "Screen.VulkanSkipDuplicateFrames", oldVulkanSkipDuplicateFrames);
     bindVulkanOption(ui->cbVulkan2D, "Screen.Vulkan2D", oldVulkan2D);
     bindVulkanOption(ui->cbVulkan3D, "Screen.Vulkan3D", oldVulkan3D);
 
@@ -175,6 +176,7 @@ void VideoSettingsDialog::on_VideoSettingsDialog_rejected()
     cfg.SetBool("Screen.UseVulkan", oldVulkanDisplay);
     cfg.SetBool("Screen.VulkanEarlyPresent", oldVulkanEarlyPresent);
     cfg.SetBool("Screen.VulkanFramePacing", oldVulkanFramePacing);
+    cfg.SetBool("Screen.VulkanSkipDuplicateFrames", oldVulkanSkipDuplicateFrames);
     cfg.SetBool("Screen.Vulkan2D", oldVulkan2D);
     cfg.SetBool("Screen.Vulkan3D", oldVulkan3D);
     cfg.SetInt("3D.Vulkan.ScaleFactor", oldVulkanScale);

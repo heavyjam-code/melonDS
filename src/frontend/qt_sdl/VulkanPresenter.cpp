@@ -1266,6 +1266,8 @@ struct VulkanPresenter::Impl
     bool swapchainInvalid = false;
     // The window might have changed its size.
     bool checkExtent = false;
+    // Whether anything was queued for display since the swapchain was created.
+    bool swapchainShown = false;
     uint32_t requestedWidth = 0, requestedHeight = 0;
     int failures = 0;
     std::chrono::steady_clock::time_point firstFailure;
@@ -1724,6 +1726,7 @@ VulkanPresenter::Impl::Status VulkanPresenter::Impl::prepareSwapchain()
     // Even if this failed, the old one can't be used anymore.
     retireSwapchain();
     swapchain.handle = newSwapchain;
+    swapchainShown = false;
     if (res != VK_SUCCESS)
         return retry(res, "vkCreateSwapchainKHR");
 
@@ -2713,6 +2716,7 @@ VulkanPresenter::Impl::Status VulkanPresenter::Impl::finishPresent(VkResult res)
             [[fallthrough]];
         case VK_SUCCESS:
             failures = 0;
+            swapchainShown = true;
             return Status::Ok;
 
         case VK_ERROR_OUT_OF_DATE_KHR:
@@ -2818,6 +2822,11 @@ bool VulkanPresenter::valid() const
 bool VulkanPresenter::accepts(const VulkanFrameSource& source) const
 {
     return impl && impl->device && impl->accepts(source);
+}
+
+bool VulkanPresenter::needsPresent() const
+{
+    return !valid() || !impl->swapchainShown || impl->surfaceLost || impl->swapchainInvalid || impl->checkExtent;
 }
 
 VulkanPresenter::Result VulkanPresenter::prepareFrame()

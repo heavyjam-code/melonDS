@@ -137,6 +137,7 @@ void EmuThread::updateVideoSettings()
     {
         next.early = cfg.GetBool("Screen.VulkanEarlyPresent");
         next.pacing = cfg.GetBool("Screen.VulkanFramePacing");
+        next.skipDuplicates = cfg.GetBool("Screen.VulkanSkipDuplicateFrames");
         if (cfg.GetBool("Screen.Vulkan2D"))
             next.vulkanLevel = cfg.GetBool("Screen.Vulkan3D") ? 2 : 1;
         if (next.vulkanLevel == 2)
@@ -404,9 +405,11 @@ void EmuThread::run()
                 emuInstance->firmwareSave->CheckFlush();
 
 #ifdef VULKAN_ENABLED
-            if (compilingShaders || !earlyPresented)
+            if (compilingShaders || !earlyDone)
+                emuInstance->drawScreen(!compilingShaders && skipDuplicates());
+#else
+            emuInstance->drawScreen();
 #endif
-                emuInstance->drawScreen();
 
 #ifdef MELONCAP
             MelonCap::Update();
@@ -596,7 +599,8 @@ u32 EmuThread::runGuestFrame()
 {
     auto& nds = *emuInstance->nds;
     QMutexLocker deviceLock(requestedVulkanLevel ? &emuInstance->vulkanRenderMutex : nullptr);
-    earlyPresented = false;
+    SetVulkanChangeTracking(nds.GetRenderer(), video.skipDuplicates);
+    earlyDone = false;
     u32 lines;
     if (video.early && earlyReady && !earlyDisabled)
     {
@@ -626,9 +630,16 @@ void EmuThread::onFrameReady(u64 frameID)
     using namespace std::chrono;
     LatencyTrace::Mark("vk.early.begin", frameID);
     const auto start = steady_clock::now();
-    earlyPresented = emuInstance->presentEarly();
+    const auto result = emuInstance->presentEarly(skipDuplicates());
     const auto elapsed = steady_clock::now() - start;
-    LatencyTrace::Mark(earlyPresented ? "vk.early.presented" : "vk.early.retry", frameID);
+    earlyDone = result != EmuInstance::EarlyPresent::Retry;
+    if (result == EmuInstance::EarlyPresent::Duplicate)
+    {
+        // This says nothing about how long presenting takes, so don't let it end a series of stalls.
+        LatencyTrace::Mark("vk.early.duplicate", frameID);
+        return;
+    }
+    LatencyTrace::Mark(earlyDone ? "vk.early.presented" : "vk.early.retry", frameID);
 
     // Repeated WSI stalls inside guest execution can disrupt audio and
     // scanline timing. Allow isolated resize stalls and retry on re-enable.

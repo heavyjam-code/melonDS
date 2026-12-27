@@ -15,6 +15,7 @@ VRAM_HASHES = tuple(f"frame.hash.vram_{bank}" for bank in "abcd")
 EARLY_BEGIN = "vk.early.begin"
 EARLY_SUCCESS = "vk.early.presented"
 EARLY_RETRY = "vk.early.retry"
+EARLY_DUPLICATE = "vk.early.duplicate"  # deliberately not displayed
 PRESENTED = "vk.presented"
 
 
@@ -107,12 +108,15 @@ def check_frame(events, versions):
 
     early = EARLY_SUCCESS in events
     if any(name in events for name in (*EARLY_HASHES, EARLY_BEGIN, EARLY_SUCCESS,
-                                       EARLY_RETRY, "gpu.frame.ready")):
+                                       EARLY_RETRY, EARLY_DUPLICATE, "gpu.frame.ready")):
         ready = single(events, "gpu.frame.ready")
         begin = single(events, EARLY_BEGIN)
-        end = single(events, EARLY_SUCCESS if early else EARLY_RETRY)
-        if early and EARLY_RETRY in events:
-            raise ValueError("one early callback reported both a retry and a successful present")
+        outcomes = [name for name in (EARLY_SUCCESS, EARLY_RETRY, EARLY_DUPLICATE) if name in events]
+        if len(outcomes) != 1:
+            raise ValueError(f"expected one outcome of the early callback, got {outcomes}")
+        end = single(events, outcomes[0])
+        if EARLY_DUPLICATE in events and presents:
+            raise ValueError("a frame was presented after it was skipped as a duplicate")
         if not ready < begin < end or ready.value != begin.value or begin.value != end.value:
             raise ValueError("early callback markers are out of order or disagree on software pair ID")
         for earlier, normal in zip(EARLY_HASHES, SCREEN_HASHES):

@@ -127,6 +127,11 @@ public:
     // state of the presenter itself, see valid() for that.
     bool accepts(const VulkanFrameSource& source) const;
 
+    // Whether the window doesn't reliably show the last presented frame anymore, because its
+    // swapchain was replaced or has to be. If so, don't leave out a frame just because it would
+    // look the same.
+    bool needsPresent() const;
+
     // Checks whether the GPU is done with the previous frame, and reclaims what it used.
     // Meant to be called before sampling input, so that this work doesn't delay the frame
     // which depends on it. Never waits, and doesn't display anything.

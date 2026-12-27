@@ -19,6 +19,7 @@
 #ifndef SCREENPANELVULKAN_H
 #define SCREENPANELVULKAN_H
 
+#include "DuplicateFramePolicy.h"
 #include "Screen.h"
 #include "VulkanDeviceView.h"
 
@@ -33,6 +34,10 @@ public:
     void refreshScene();
     void drawScreen() override;
     bool prepareFrame();
+    // Whether to leave out the current guest frame, see DuplicateFramePolicy. If not, it has
+    // to be presented right after this. Frames which should be displayed in any case, like
+    // while paused, can be presented without asking.
+    bool skipDuplicateFrame();
     VulkanPresenter::Result presentFrame();
     static void presentWindows(ScreenPanelVulkan** panels, size_t count);
 
@@ -43,6 +48,7 @@ private:
     void setupScreenLayout() override;
     void osdRenderItem(OSDItem* item) override;
     bool buildLayers(VulkanPresenter::BatchItem& item);
+    bool getContentVersions(melonDS::DuplicateFramePolicy::Frame& frame);
     void reportPixelFallback(bool rejected);
     void finishPresent(VulkanPresenter::Result result);
     void requestFallback();
@@ -64,6 +70,7 @@ private:
     // when the emulation thread consumes this snapshot.
     struct Scene
     {
+        uint64_t revision;
         uint32_t width, height;
         float ratio;
         std::vector<Screen> screens;
@@ -75,6 +82,7 @@ private:
     QTimer expiry;
     QMutex sceneMutex;
     std::shared_ptr<const Scene> scene;
+    uint64_t sceneRevision = 0; // GUI thread only
 
     std::unique_ptr<VulkanPresenter> presenter;
     // The presenter owns the device. Use its identity only for batching.
@@ -82,6 +90,8 @@ private:
     VulkanFrameSource submittedSource;
     std::shared_ptr<const Scene> submittedScene;
     std::vector<VulkanPresenter::Layer> layers;
+    melonDS::DuplicateFramePolicy duplicates;
+    melonDS::PixelVersions pixelVersions;
     bool failed = false;
     bool rejectionReported = false;
 };

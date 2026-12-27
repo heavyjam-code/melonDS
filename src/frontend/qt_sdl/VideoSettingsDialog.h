@@ -83,6 +83,7 @@ private:
     bool oldVulkanDisplay;
     bool oldVulkanEarlyPresent;
     bool oldVulkanFramePacing;
+    bool oldVulkanSkipDuplicateFrames;
     bool oldVulkan2D;
     bool oldVulkan3D;
     int oldVulkanScale;

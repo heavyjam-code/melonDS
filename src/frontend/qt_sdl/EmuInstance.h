@@ -128,7 +128,8 @@ public:
     void makeCurrentGL();
     void releaseGL();
 
-    void drawScreen();
+    // Duplicates can only be skipped with a single Vulkan window.
+    void drawScreen(bool skipDuplicates = false);
 
 #ifdef VULKAN_ENABLED
     class DrawGuard
@@ -145,7 +146,14 @@ public:
     };
 
     bool prepareVideoFrame();
-    bool presentEarly();
+
+    enum class EarlyPresent
+    {
+        Presented,
+        Duplicate, // Deliberately left out, there is nothing to do at the end of the frame
+        Retry,
+    };
+    EarlyPresent presentEarly(bool skipDuplicates);
 
     // A GUI change can affect multiple instances, including child windows.
     // Hold off further draws until the change (or its deferred retry) finishes.

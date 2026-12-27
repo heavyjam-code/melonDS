@@ -55,6 +55,18 @@ struct VRAMTrackingSet
 
 class Renderer;
 
+// How the frame identified by GPU::GetPresentationFrameId relates to 3D scenes.
+struct FrameContent
+{
+    // Physical screens with the live 3D layer on any line, bit 0 for top and 1 for bottom.
+    // This doesn't include scenes which are displayed through a capture.
+    u8 Screens3D = 0;
+
+    // VBlank has latched a new scene. It's rendered from line 215 on, and shown by the
+    // following frame. This one still shows the previous scene.
+    bool SceneFollows = false;
+};
+
 class GPU
 {
 public:
@@ -86,6 +98,10 @@ public:
     // Resolve the current drawing pair for CPU reads during the callback.
     // Clears the view when unavailable. The renderer may wait for completion.
     bool GetDrawingSoftwareFrame(SoftwareFrame& frame) const noexcept;
+
+    // Available from the callback until the next frame begins. Returns false if the
+    // frame didn't go through VBlank in the normal way.
+    bool GetFrameContent(FrameContent& content) const noexcept;
 
     using FrameReadyCallback = void (*)(void*, u64 frameID);
     // Register before RunFrame and clear on its return. The callback runs at
@@ -832,6 +848,8 @@ private:
     void* FrameReadyData = nullptr;
     detail::SoftwareFrameProgress FrameProgress;
     bool FrameCaptureActive = false;
+    FrameContent Content;
+    bool ContentLatched = false;
 
     u16 VRAMCaptureBlockFlags[16];
 

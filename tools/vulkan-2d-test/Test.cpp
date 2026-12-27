@@ -269,7 +269,7 @@ void Seed(GPU& gpu)
     gpu.GPU3D.RenderClearAttr2 = 0x7fff;
 }
 
-void ConfigureLine(GPU& gpu, u32 frame, u32 y)
+void ConfigureLine(GPU& gpu, u32 frame, u32 y, bool writeVRAM = true)
 {
     std::mt19937 random((frame * 256 + y) * 9973 + 471);
     gpu.ScreenSwap = random() & 1;
@@ -329,7 +329,7 @@ void ConfigureLine(GPU& gpu, u32 frame, u32 y)
         gpu.Palette[random() % 2048] = random();
         gpu.OAM[random() % 2048] = random();
     }
-    for (int i = 0; i < 9; ++i)
+    for (int i = 0; i < 9 && writeVRAM; ++i)
     {
         const u32 addr = random() & gpu.VRAMMask[i];
         gpu.VRAM[i][addr] = random();
@@ -340,7 +340,7 @@ void ConfigureLine(GPU& gpu, u32 frame, u32 y)
         for (auto& map : gpu.VRAMMap_ABG) map = (y & 1) ? 1 : 4;
 }
 
-bool TestLines(bool compute)
+bool TestLines(bool compute, bool trackChanges = false)
 {
     const auto previousScenes = directScenes;
     auto first = std::make_unique<NDS>();
@@ -355,6 +355,7 @@ bool TestLines(bool compute)
     b.SetRenderer(std::move(renderer));
     auto& ref = a.GetRenderer();
     auto& vk = b.GetRenderer();
+    SetVulkanChangeTracking(vk, trackChanges);
     Seed(a);
     Seed(b);
     ref.Start3DRendering();
@@ -391,8 +392,8 @@ bool TestLines(bool compute)
         if (VulkanRendererLevel(vk) != (compute ? 2 : 1) || !SameScreens(ref, vk, frame))
             return false;
     }
-    std::printf("2D with %s 3D matched all 1,179,648 pixels, window latches and capture data.\n",
-                compute ? "Vulkan" : "software");
+    std::printf("2D with %s 3D matched all 1,179,648 pixels, window latches and capture data%s.\n",
+                compute ? "Vulkan" : "software", trackChanges ? " while tracking changes" : "");
     return (directScenes > previousScenes) == compute;
 }
 
@@ -794,6 +795,223 @@ bool ReadScreens(const VulkanFrameSource& frame, u32 scale, std::vector<u32>& pi
 constexpr u32 ScreenWidth = VulkanFrameSource::Width;
 constexpr u32 ScreenHeight = VulkanFrameSource::Height;
 constexpr u32 NativePixels = ScreenWidth * ScreenHeight;
+
+// Changes a single input of the compositor, which may or may not be visible.
+void Mutate(GPU& gpu, u32 kind, u32 value)
+{
+    auto& e = value & 1 ? gpu.GPU2D_B : gpu.GPU2D_A;
+    value >>= 1;
+    const u32 bg = value & 3, pair = value & 1, bit = (value >> 2) & 31;
+    auto write = [&](u32 bank) {
+        // Sprites rarely use one particular color of an extended palette (F or I).
+        const u32 bytes = bank == 5 || bank == 8 ? 512 : 1;
+        for (u32 i = 0; i < bytes; ++i)
+        {
+            const u32 addr = ((value >> 2) + i) & gpu.VRAMMask[bank];
+            gpu.VRAM[bank][addr] ^= 1 + (value & 0x7f);
+            gpu.VRAMDirty[bank][addr / VRAMDirtyGranularity] = true;
+        }
+    };
+    switch (kind)
+    {
+    case 0: e.DispCnt ^= 1u << bit; break;
+    case 1: e.LayerEnable ^= 1u << (bit % 5); break;
+    case 2: e.BGCnt[bg] ^= 1u << (value & 0x400 ? bit & 1 : bit & 15); break; // more often the priority
+    case 3: e.BGXPos[bg] ^= 1u << (bit % 9); break;
+    case 4: e.BGYPos[bg] ^= 1u << (bit % 9); break;
+    case 5: e.BGXRefInternal[pair] ^= 1 << (bit % 18); break;
+    case 6: e.BGYRefInternal[pair] ^= 1 << (bit % 18); break;
+    case 7: e.BGRotA[pair] ^= 1 << (bit % 10); break;
+    case 8: e.BGRotC[pair] ^= 1 << (bit % 10); break;
+    case 9: e.Win0Coords[pair] ^= 1u << (bit & 7); break;
+    case 10: e.Win1Coords[pair] ^= 1u << (bit & 7); break;
+    case 11: e.WinCnt[bg] ^= 1u << (bit % 6); break;
+    case 12: e.Win0Active ^= 1u << pair; break;
+    case 13: e.Win1Active ^= 1u << pair; break;
+    case 14: e.BlendCnt ^= 1u << (bit % 14); break;
+    case 15: e.EVA ^= 1u << bg; break;
+    case 16: e.EVB ^= 1u << bg; break;
+    case 17: e.EVY ^= 1u << bg; break;
+    case 18: e.BGMosaicSize[0] ^= 1u << bg; break;
+    case 19: e.BGMosaicLine ^= 1u << (bit & 7); break;
+    case 20: e.OBJMosaicSize[0] ^= 1u << bg; break;
+    case 21: e.Enabled = !e.Enabled; break;
+    case 22: e.ForcedBlank ^= 1; break;
+    case 23: (e.Num ? gpu.MasterBrightnessB : gpu.MasterBrightnessA) ^= 1u << (bit < 5 ? bit : 14 + pair); break;
+    case 24: gpu.ScreenSwap = !gpu.ScreenSwap; break;
+    case 25: gpu.ScreensEnabled = !gpu.ScreensEnabled; break;
+    case 26: gpu.GPU3D.RenderXPos ^= 1u << (bit % 9); break;
+    case 27: gpu.Palette[1024 * e.Num + (value >> 2) % (value & 0x400 ? 2 : 1024)] ^= 1 + (value & 0x7e); break;
+    case 28: gpu.DispFIFOBuffer[(value >> 2) & 255] ^= 1u << (bit & 15); break;
+    case 29: gpu.CaptureCnt ^= 1u << (bit & 7); break;
+    default: write(kind % 9); break;
+    }
+}
+
+// States which random registers rarely have for a whole frame, and the inputs which matter
+// for them.
+constexpr u32 NewScene = 39, NoChange = 40;
+constexpr u8 Relevant[][6] = {
+    {0, 0, 2, 2, 14, NewScene}, // as configured, in addition to all of the other inputs
+    {36, 37, 38, 30, 23, 0},    // VRAM display
+    {28, 28, 28, 23, 0, 0},     // main memory display
+    {25, 25, 25, 23, 0, 0},     // display off
+    {23, 23, 23, 21, 24, 25},   // engine disabled
+    {23, 23, 23, 22, 24, 25},   // forced blank
+    {27, 27, 27, 26, 0, NewScene}, // only the 3D layer and the backdrop
+    {2, 2, 2, 27, 1, NewScene}, // 3D with one background and sprites
+};
+
+void Specialize(GPU& gpu, u32 variant)
+{
+    if (!variant)
+        return;
+    gpu.ScreensEnabled = true;
+    gpu.VRAMMap_LCDC = 15;
+    for (auto* e : {&gpu.GPU2D_A, &gpu.GPU2D_B})
+    {
+        const u32 mode = variant == 3 ? 0 : variant < 3 && !e->Num ? variant + 1 : 1;
+        e->DispCnt = (e->DispCnt & ~0x30000u) | (mode << 16);
+        e->Enabled = variant != 4;
+        e->ForcedBlank = variant == 5;
+        if (variant < 6)
+            continue;
+        e->DispCnt = (e->DispCnt & ~0xe007u) | 8;
+        e->LayerEnable = variant == 6 ? !e->Num : 0x13;
+    }
+}
+
+// Equal content versions promise equal pixels. Compare every frame with the one before it on
+// the GPU, while changing a single input at a time in all kinds of configurations.
+bool TestContentVersions(bool compute, u32 scale)
+{
+    constexpr u32 Setups = 12;
+    // Some lines of a setup write different values to the same address. That VRAM is never the
+    // same for a whole frame, so there also have to be setups without writes.
+    auto writes = [](u32 setup) { return setup >= 6; };
+    const u32 pixels = 256 * 192 * scale * scale;
+    auto nds = std::make_unique<NDS>();
+    auto& gpu = nds->GPU;
+    gpu.Reset();
+    gpu.SetRenderer(CreateVulkanRenderer(*nds, {}, compute, scale));
+    auto& vk = gpu.GetRenderer();
+    if (VulkanRendererLevel(vk) != (compute ? 2 : 1))
+        return false;
+    Seed(gpu);
+
+    std::mt19937 random(compute ? 91 : 17);
+    u64 last[2] {};
+    std::vector<u32> before, image;
+    u32 kept = 0, same = 0, changed = 0, repeats = 0, repeated = 0, scenes = 0;
+    auto draw = [&](u32 setup, u32 variant, u32 kind, u32 row, u32 value) {
+        if (kind == NewScene)
+            gpu.GPU3D.RenderClearAttr1 ^= 1u << (value % 5);
+        gpu.GPU3D.RenderFrameIdentical = kind != NewScene;
+        // Registers are configured again for each row, but memory keeps its contents.
+        const bool everywhere = (value >> 31) && kind != 27 && kind < 30;
+        vk.Start3DRendering();
+        for (u32 y = 0; y < 192; ++y)
+        {
+            ConfigureLine(gpu, setup, y, writes(setup));
+            Specialize(gpu, variant);
+            if (kind < NewScene && (y == row || everywhere))
+                Mutate(gpu, kind, value);
+            vk.DrawSprites(y);
+            vk.DrawScanline(y);
+        }
+        vk.VBlank();
+        gpu.FinishFrame(263);
+    };
+    // Returns the screens with a new version, or a negative value on failure.
+    auto check = [&](u32 setup, u32 kind) {
+        u64 versions[2] {};
+        VulkanFrameSource source {};
+        before.swap(image);
+        if (!GetVulkanFrameSource(vk, source) || !GetVulkanContentVersions(vk, versions) ||
+            !versions[0] || !versions[1] || !ReadScreens(source, scale, image))
+            return -1;
+        int result = 0;
+        for (u32 screen = 0; screen < 2 && !before.empty(); ++screen)
+        {
+            const bool equal = std::equal(image.data() + screen * pixels, image.data() + (screen + 1) * pixels,
+                                          before.data() + screen * pixels);
+            if (versions[screen] != last[screen])
+            {
+                result |= 1 << screen;
+                ++(equal ? same : changed);
+                scenes += kind == NewScene && !equal;
+            }
+            else if (equal)
+                ++kept;
+            else
+            {
+                std::fprintf(stderr, "Screen %u changed with input %u of setup %u, but kept its version.\n",
+                             screen, kind, setup);
+                return -1;
+            }
+        }
+        std::copy(versions, versions + 2, last);
+        return result;
+    };
+
+    // The versions aren't known without tracking, or if it was started during a frame.
+    u64 unknown[2] {};
+    draw(0, 0, NoChange, 0, 0);
+    if (GetVulkanContentVersions(vk, unknown))
+        return false;
+    SetVulkanChangeTracking(vk, true);
+    if (GetVulkanContentVersions(vk, unknown))
+        return false;
+
+    for (u32 setup = 0; setup < Setups; ++setup)
+    {
+        if (setup == 10) // displaced VCOUNT, always incomplete
+            continue;
+        // Setup 9 remaps VRAM on every line, which is slow.
+        const u32 rounds = scale > 1 || setup == 9 ? 1 : 2;
+        constexpr u32 Special = std::size(Relevant) * std::size(Relevant[0]);
+        for (u32 i = 0; i < rounds * Special + NewScene; ++i)
+        {
+            const u32 variant = i < rounds * Special ? i % Special / std::size(Relevant[0]) : 0;
+            const u32 kind = i < rounds * Special ? Relevant[variant][i % std::size(Relevant[0])] : i - rounds * Special;
+            const u32 row = random() % 192, value = random();
+            for (bool mutated : {false, true, false})
+            {
+                draw(setup, variant, mutated ? kind : NoChange, row, value);
+                if (check(setup, kind) < 0)
+                    return false;
+                // Nothing at all is different in an exact repeat.
+                if (writes(setup) || mutated || i % 16)
+                    continue;
+                for (u32 n = 0; n < 2; ++n)
+                {
+                    draw(setup, variant, NoChange, 0, 0);
+                    const int screens = check(setup, NoChange);
+                    if (screens < 0)
+                        return false;
+                    repeats += n;
+                    repeated += n && !screens;
+                }
+            }
+        }
+    }
+    std::printf("%ux content versions with %s 3D: %u kept with equal pixels, %u new with different ones (%u by a new scene), "
+                "%u new without a visible change. %u of %u exact repeats recognized.\n",
+                scale, compute ? "Vulkan" : "software", kept, changed, scenes, same, repeated, repeats);
+
+    // Neither an incomplete frame nor another renderer has versions.
+    vk.DrawScanline(0);
+    gpu.VCount = 0;
+    gpu.FinishFrame(263);
+    if (GetVulkanContentVersions(vk, unknown))
+        return false;
+    SetVulkanChangeTracking(vk, false);
+    gpu.SetRenderer(nullptr);
+    SetVulkanChangeTracking(gpu.GetRenderer(), true);
+    return !GetVulkanContentVersions(gpu.GetRenderer(), unknown) && kept && changed && (scenes || !compute) &&
+           repeats && repeated == repeats;
+}
+
 constexpr u32 Red = 0xffff0000u, Green = 0xff00ff00u, Blue = 0xff0000ffu, Yellow2D = 0xfffbfb00u;
 constexpr u32 RedBlended = 0xff82007du, GreenBlended = 0xff00827du;
 constexpr u16 CaptureSentinel = 0x5aa5;
@@ -1251,6 +1469,77 @@ bool TestEarlyPublication()
     return ok;
 }
 
+// The core tells which screen has the 3D layer, and whether the next frame has a new scene.
+bool TestFrameContent()
+{
+    auto nds = std::make_unique<NDS>();
+    nds->Reset();
+    nds->Start();
+    auto& gpu = nds->GPU;
+    struct Callback
+    {
+        GPU& gpu;
+        FrameContent content;
+        bool called = false, valid = false;
+    };
+    // Without VBlank, the frame ends early, like for a guest which writes VCOUNT.
+    auto run = [&](bool swap, bool flush, u32 display, FrameContent& content, bool vblank = true) {
+        gpu.SetPowerCnt(0x020f | (swap ? 0x8000 : 0));
+        nds->PowerControl9 = 0x020f | (swap ? 0x8000 : 0);
+        gpu.GPU2D_A.DispCnt = display;
+        gpu.GPU3D.FlushRequest = flush;
+        Callback state {gpu, {}};
+        gpu.SetFrameReadyCallback([](void* data, u64) {
+            auto& state = *static_cast<Callback*>(data);
+            state.called = true;
+            state.valid = state.gpu.GetFrameContent(state.content);
+        }, &state);
+        gpu.StartFrame();
+        FrameContent stale;
+        if (gpu.GetFrameContent(stale))
+            return false;
+        for (u32 row = 0; row < (vblank ? 192u : 100u); ++row)
+        {
+            nds->CancelEvent(Event_LCD);
+            gpu.StartHBlank(row);
+            nds->CancelEvent(Event_LCD);
+            gpu.StartScanline(row + 1);
+        }
+        nds->CancelEvent(Event_LCD);
+        gpu.FinishFrame(263);
+        // The answer is the same for the early callback and at the end of the frame.
+        const bool valid = gpu.GetFrameContent(content);
+        return vblank ? valid && state.called && state.valid && state.content.Screens3D == content.Screens3D &&
+                        state.content.SceneFollows == content.SceneFollows
+                      : !valid && !state.called;
+    };
+
+    constexpr u32 With3D = 0x10108, Without3D = 0x10100, Blank = 0x10188, VRAMDisplay = 0x20108;
+    FrameContent content;
+    bool ok = run(true, true, With3D, content); // settles the display enables
+    ok = ok && run(true, true, With3D, content) && content.Screens3D == 1 && content.SceneFollows;
+    ok = ok && run(true, false, With3D, content) && content.Screens3D == 1 && !content.SceneFollows;
+    ok = ok && run(false, false, With3D, content) && content.Screens3D == 2 && !content.SceneFollows;
+    ok = ok && run(true, true, Without3D, content) && content.Screens3D == 0 && content.SceneFollows;
+    ok = ok && run(true, false, Blank, content) && content.Screens3D == 0;
+    ok = ok && run(true, false, VRAMDisplay, content) && content.Screens3D == 0;
+    // A fog color change without new geometry still renders a new scene.
+    gpu.GPU3D.FogColor ^= 1;
+    ok = ok && run(true, false, With3D, content) && content.SceneFollows;
+    ok = ok && run(true, false, With3D, content, false);
+    ok = ok && run(true, false, With3D, content) && !content.SceneFollows;
+    // The guest sleeps, so nothing new is drawn.
+    const auto lastFrame = gpu.GetPresentationFrameId();
+    gpu.BlankFrame();
+    ok = ok && gpu.GetPresentationFrameId() == lastFrame && !gpu.GetFrameContent(content);
+    ok = ok && run(true, false, With3D, content);
+    gpu.Reset();
+    ok = ok && !gpu.GetFrameContent(content);
+    if (ok)
+        std::puts("Frame content followed screen swaps, scene flushes, blank screens, skipped VBlanks and sleep.");
+    return ok;
+}
+
 bool Test3DFallback()
 {
     auto nds = std::make_unique<NDS>();
@@ -1322,11 +1611,21 @@ bool GetVulkanDeviceView(const std::shared_ptr<VulkanPresenter::Device>&, Vulkan
     return true;
 }
 
-int main()
+int main(int argc, char** argv)
 {
-    const bool ok = InitDevice() && TestLines(false) && TestLines(true) && TestCaptureReuse() && TestAlternating3D() &&
-                    TestHandoff() && TestEarlyPublication() && Test3DFallback() && TestVulkan3D(device) &&
-                    TestScaledScreens() && TestScaledImageFallback();
+    // Pass one of these names to only run a part of the checks, for example in parallel.
+    auto selected = [&](const char* part) { return argc < 2 || !std::strcmp(argv[1], part); };
+    bool ok = InitDevice();
+    if (selected("content-software"))
+        ok = ok && TestContentVersions(false, 1) && TestFrameContent();
+    if (selected("content-compute"))
+        ok = ok && TestLines(true, true) && TestContentVersions(true, 1);
+    if (selected("content-scaled"))
+        ok = ok && TestContentVersions(true, 4);
+    if (selected("render"))
+        ok = ok && TestLines(false) && TestLines(true) && TestCaptureReuse() && TestAlternating3D() &&
+             TestHandoff() && TestEarlyPublication() && Test3DFallback() && TestVulkan3D(device) &&
+             TestScaledScreens() && TestScaledImageFallback();
     ShutdownDevice();
     std::printf("%s, %u Vulkan validation errors\n", ok ? "PASS" : "FAIL", validationErrors.load());
     return !ok || validationErrors.load() != 0;

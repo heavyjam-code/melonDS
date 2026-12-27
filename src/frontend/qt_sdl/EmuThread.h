@@ -171,6 +171,7 @@ private:
         bool vulkan = false;
         bool early = false;
         bool pacing = false;
+        bool skipDuplicates = false;
         int vulkanLevel = 0;
         melonDS::u32 vulkanScale = 1;
 #endif
@@ -180,6 +181,8 @@ private:
 
 #ifdef VULKAN_ENABLED
     bool vulkanPacing() const { return video.pacing; }
+    // A frame step is already paused while its frame runs, and always has to be displayed.
+    bool skipDuplicates() const { return video.skipDuplicates && emuStatus == emuStatus_Running; }
     void prepareVideoFrame();
     melonDS::u32 runGuestFrame();
     void onFrameReady(melonDS::u64 frameID);
@@ -188,7 +191,7 @@ private:
     melonDS::u32 requestedVulkanScale = 1;
     int activeVulkanLevel = 0;
     bool earlyReady = false;
-    bool earlyPresented = false;
+    bool earlyDone = false; // presented, or deliberately left out
     bool earlyDisabled = false;
     unsigned slowEarlyPresents = 0;
 #endif

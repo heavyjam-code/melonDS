@@ -24,6 +24,8 @@ RENDERER_SPANS = (
 )
 RENDERER_ACTIVITY = ("vk.2d.submit", "vk.2d.complete", "vk.2d.capture.hit", "vk.2d.capture.miss",
                      "vk3d.submitted", "vk3d.reused", "vk3d.failed", "vk.2d.fallback")
+# The frame was deliberately not displayed, so it has no window outcomes.
+DUPLICATE_SKIPS = ("vk.duplicate.skipped", "vk.duplicate.deferred")
 RENDERERS = {"software", "vulkan_2d", "vulkan_3d", "opengl", "opengl_compute"}
 RENDERER_MARKERS = {f"video.renderer.{renderer}": renderer for renderer in RENDERERS}
 NS_PER_SECOND = 1_000_000_000
@@ -174,13 +176,14 @@ def collect(run, skip, length):
                     counts["unexpected window outcomes"] += 1
             elif event in ("vk.early.presented", "vk.early.retry", "vk.early.disabled", "video.renderer.vulkan_fallback"):
                 counts[event] += 1
-            elif event in RENDERER_ACTIVITY:
+            elif event in RENDERER_ACTIVITY or event in DUPLICATE_SKIPS:
                 counts[event] += 1
 
         pairs = {event[3] for event in events_named(records, "vk.frame")}
+        deliberate = not frame_outcomes and any(event[2] in DUPLICATE_SKIPS for event in records)
         for window in run.windows:
             window_label = window_names[window]
-            counts["missing window outcomes"] += not frame_outcomes[window]
+            counts["missing window outcomes"] += not frame_outcomes[window] and not deliberate
             counts["duplicate window presents"] += max(0, frame_outcomes[window][PRESENT] - 1)
             counts["extra window outcomes"] += max(0, sum(frame_outcomes[window].values()) - 1)
             if frame_outcomes[window][PRESENT] and len(pairs) == 1:
@@ -216,7 +219,7 @@ def collect(run, skip, length):
             else:
                 unmatched["Guest start → primary present return"] += 1
         if dict(frame_outcomes) != expected_windows:
-            counts["frames without all window presents"] += 1
+            counts["frames without all window presents"] += not deliberate
             continue
         batch_sizes = sum(event[3] for event in events_named(records, "vk_present_batch_end"))
         if missing_serial or missing_batch or len(serial) + batch_sizes != len(run.windows) or not present_end:

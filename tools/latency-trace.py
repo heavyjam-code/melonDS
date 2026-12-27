@@ -27,7 +27,7 @@ SPANS = (
     ("Audio sync wait", "audio.sync.wait.begin", "audio.sync.wait.end", False),
     ("Deadline wait", "pacer.deadline.wait.begin", "pacer.deadline.wait.end", False),
     ("Early frame dispatch", "gpu.frame.ready", "vk.early.begin", True),
-    ("Early present attempt", "vk.early.begin", ("vk.early.presented", "vk.early.retry"), True),
+    ("Early present attempt", "vk.early.begin", ("vk.early.presented", "vk.early.retry", "vk.early.duplicate"), True),
 )
 MEASURED_VALUES = (
     ("Limiter overshoot", "limiter.sleep.end"),

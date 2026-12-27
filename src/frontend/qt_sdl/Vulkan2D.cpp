@@ -17,6 +17,7 @@
 */
 
 #include "Vulkan2D.h"
+#include "Vulkan2DChanges.h"
 #include "Vulkan2DState.h"
 #include "Vulkan2D_comp.h"
 #include "Vulkan3D.h"
@@ -558,6 +559,11 @@ public:
         return true;
     }
     bool FrameSource(VulkanFrameSource& source) const noexcept;
+    void TrackChanges(bool enabled) noexcept;
+    bool ContentVersions(u64 (&versions)[2]) const noexcept
+    {
+        return active && sealedPair && changes && changes->screens.GetVersions(versions);
+    }
 
 private:
     bool IsDrawingFrameReady() const noexcept override { return !failedFrame; }
@@ -580,7 +586,18 @@ private:
     void StoreMirror();
     bool LookupCapture(u32 texParam, VkDescriptorBufferInfo& source) const noexcept;
     void UpdateVRAM(u32 engine);
+    template<u32 Size>
+    void UpdatePages(u32 engine, ScreenChanges::Region region, u32 base, const u8* src, NonStupidBitField<Size>& dirty);
     void Record(Scanline2D& dst, melonDS::GPU2D& regs, u32 row, bool capture2D);
+    void RecordTracked(Scanline2D& dst, melonDS::GPU2D& regs, u32 row, bool capture2D);
+
+    struct ChangeTracking
+    {
+        ScreenChanges screens;
+        // The mapped input can be slow to read, and keeps stale values in unused fields.
+        Scanline2D line;
+        u64 scene = 0;
+    };
 
     VulkanDeviceView view;
     u32 requestedScale; // zero selects software 3D
@@ -591,6 +608,7 @@ private:
     bool sceneChecked = false;
     CaptureMirror mirror;
     PageTable tables[2];
+    std::unique_ptr<ChangeTracking> changes;
     u32 first = 0, rows = 0, used = 0;
     u32* pendingDestination[2] {};
     u32 pendingFirst = 0, pendingRows = 0, consecutiveRows = 0;
@@ -786,6 +804,29 @@ void VulkanRenderer::VBlank()
     const bool complete = active && rows && consecutiveRows == Height && !GPU.GPU3D.AbortFrame;
     Flush(complete);
     sealedPair = drawingPair = complete && !failedFrame;
+    if (changes)
+    {
+        changes->screens.Seal(sealedPair);
+        if (sealedPair && scene.buffer)
+            LatencyTrace::Mark("vk3d.displayed", changes->scene);
+    }
+}
+
+void VulkanRenderer::TrackChanges(bool enabled) noexcept
+{
+    if (enabled == bool(changes))
+        return;
+    changes.reset();
+    if (!enabled)
+        return;
+    try
+    {
+        changes = std::make_unique<ChangeTracking>();
+    }
+    catch (const std::bad_alloc&)
+    {
+        // Optional. Every frame is presented without it.
+    }
 }
 
 void VulkanRenderer::SwapBuffers()
@@ -918,10 +959,17 @@ bool VulkanRenderer::LookupCapture(u32 texParam, VkDescriptorBufferInfo& source)
     return true;
 }
 
+template<u32 Size>
+void VulkanRenderer::UpdatePages(u32 engine, ScreenChanges::Region region, u32 base, const u8* src,
+                                 NonStupidBitField<Size>& dirty)
+{
+    tables[engine].Update(src, base, dirty, compositor->Pages(), used);
+    if (changes)
+        changes->screens.UpdateVRAM(engine, region, src, dirty, !tables[engine].initialized);
+}
+
 void VulkanRenderer::UpdateVRAM(u32 engine)
 {
-    auto& table = tables[engine];
-    u8* pool = compositor->Pages();
     if (engine == 0)
     {
         auto bg = GPU.VRAMDirty_ABG.DeriveState(GPU.VRAMMap_ABG, GPU);
@@ -930,9 +978,9 @@ void VulkanRenderer::UpdateVRAM(u32 engine)
         GPU.MakeVRAMFlat_ABGCoherent(bg);
         GPU.MakeVRAMFlat_ABGExtPalCoherent(bgPal);
         GPU.MakeVRAMFlat_AOBJExtPalCoherent(objPal);
-        table.Update(GPU.VRAMFlat_ABG, 0, bg, pool, used);
-        table.Update(GPU.VRAMFlat_ABGExtPal, VK2D_BG_PALETTE_PAGE, bgPal, pool, used);
-        table.Update(GPU.VRAMFlat_AOBJExtPal, VK2D_OBJ_PALETTE_PAGE, objPal, pool, used);
+        UpdatePages(engine, ScreenChanges::Background, 0, GPU.VRAMFlat_ABG, bg);
+        UpdatePages(engine, ScreenChanges::BackgroundPalette, VK2D_BG_PALETTE_PAGE, GPU.VRAMFlat_ABGExtPal, bgPal);
+        UpdatePages(engine, ScreenChanges::ObjectPalette, VK2D_OBJ_PALETTE_PAGE, GPU.VRAMFlat_AOBJExtPal, objPal);
     }
     else
     {
@@ -942,11 +990,23 @@ void VulkanRenderer::UpdateVRAM(u32 engine)
         GPU.MakeVRAMFlat_BBGCoherent(bg);
         GPU.MakeVRAMFlat_BBGExtPalCoherent(bgPal);
         GPU.MakeVRAMFlat_BOBJExtPalCoherent(objPal);
-        table.Update(GPU.VRAMFlat_BBG, 0, bg, pool, used);
-        table.Update(GPU.VRAMFlat_BBGExtPal, VK2D_BG_PALETTE_PAGE, bgPal, pool, used);
-        table.Update(GPU.VRAMFlat_BOBJExtPal, VK2D_OBJ_PALETTE_PAGE, objPal, pool, used);
+        UpdatePages(engine, ScreenChanges::Background, 0, GPU.VRAMFlat_BBG, bg);
+        UpdatePages(engine, ScreenChanges::BackgroundPalette, VK2D_BG_PALETTE_PAGE, GPU.VRAMFlat_BBGExtPal, bgPal);
+        UpdatePages(engine, ScreenChanges::ObjectPalette, VK2D_OBJ_PALETTE_PAGE, GPU.VRAMFlat_BOBJExtPal, objPal);
     }
-    table.initialized = true;
+    tables[engine].initialized = true;
+}
+
+void VulkanRenderer::RecordTracked(Scanline2D& dst, melonDS::GPU2D& regs, u32 row, bool capture2D)
+{
+    if (!changes)
+    {
+        Record(dst, regs, row, capture2D);
+        return;
+    }
+    Record(changes->line, regs, row, capture2D);
+    std::memcpy(&dst, &changes->line, sizeof(dst));
+    changes->screens.Record(regs.Num, changes->line);
 }
 
 void VulkanRenderer::Record(Scanline2D& dst, melonDS::GPU2D& regs, u32 row, bool capture2D)
@@ -1082,10 +1142,18 @@ void VulkanRenderer::DrawScanline(u32 row)
     PrepareMirror(row, writeCapture);
 
     if (!rows)
+    {
         first = row;
+        Vulkan3DStats stats;
+        if (changes && scene.buffer && GetVulkan3DStats(*Rend3D, stats))
+        {
+            changes->scene = stats.submitted;
+            changes->screens.SetScene(stats.submitted);
+        }
+    }
     auto* lines = compositor->Lines() + 2 * rows;
-    Record(lines[0], GPU.GPU2D_A, row, capture2D);
-    Record(lines[1], GPU.GPU2D_B, row, false);
+    RecordTracked(lines[0], GPU.GPU2D_A, row, capture2D);
+    RecordTracked(lines[1], GPU.GPU2D_B, row, false);
     ++rows;
 
     // All display sources, including an aliased LCDC bank, were sampled
@@ -1127,5 +1195,17 @@ bool GetVulkanFrameSource(const Renderer& renderer, VulkanFrameSource& frame) no
 {
     const auto* vulkan = dynamic_cast<const Vulkan2D::VulkanRenderer*>(&renderer);
     return vulkan && vulkan->FrameSource(frame);
+}
+
+void SetVulkanChangeTracking(Renderer& renderer, bool enabled) noexcept
+{
+    if (auto* vulkan = dynamic_cast<Vulkan2D::VulkanRenderer*>(&renderer))
+        vulkan->TrackChanges(enabled);
+}
+
+bool GetVulkanContentVersions(const Renderer& renderer, std::uint64_t (&versions)[2]) noexcept
+{
+    const auto* vulkan = dynamic_cast<const Vulkan2D::VulkanRenderer*>(&renderer);
+    return vulkan && vulkan->ContentVersions(versions);
 }
 }

@@ -45,13 +45,14 @@ pixels at the normal end of the emulated frame. Each presenting window has
 one submission slot, and the windows of an emulation instance share a queue.
 The presenter calls the primary window first by default. Set
 `MELONDS_VULKAN_SERIAL_PRESENT=0` to try combined multi-window presents.
-Enable the four options individually in **Vulkan experiments**.
+Enable the five options individually in **Vulkan experiments**.
 All default to off.
 
 | Control | What it changes |
 | --- | --- |
 | **Early presentation** | Attempts to present a completed screen pair at guest VBlank. If the pair or presenter is unavailable, the normal frame boundary remains available. Repeated stalls can disable early attempts during the run. |
 | **Frame pacing** | Adds deadline-based timing when the frame limiter is active on the Vulkan path. |
+| **Skip duplicate frame display** | Opt-in setting (`Screen.VulkanSkipDuplicateFrames`, default off) available whenever the Vulkan display backend is active, intended for 30 FPS games with driver frame generation. Skips repeated host presentations without slowing emulation, prioritizing updates on the gameplay screen while allowing the other screen to wait at most one emulated frame. |
 | **Vulkan 2D** | Uses GPU compute for native-resolution DS 2D graphics and initially keeps software 3D. The renderer retains a CPU-visible frame and capture path. |
 | **Vulkan compute 3D** | Requires Vulkan 2D. Renders 3D into a GPU buffer at the selected scale and keeps a native image for capture and CPU reads. |
 

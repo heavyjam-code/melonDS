@@ -20,7 +20,7 @@ add_custom_command(
     COMMENT "Compiling Vulkan shader Vulkan2D.comp"
     VERBATIM)
 set_source_files_properties("${VULKAN_2D_HEADER}" PROPERTIES SKIP_AUTOGEN ON)
-target_sources(melonDS PRIVATE Vulkan2D.cpp Vulkan2D.h Vulkan2DState.h "${VULKAN_2D_HEADER}")
+target_sources(melonDS PRIVATE Vulkan2D.cpp Vulkan2D.h Vulkan2DChanges.h Vulkan2DState.h "${VULKAN_2D_HEADER}")
 
 # The offscreen regression executable creates its own device. Only this
 # opt-in target needs the Vulkan import library or the dummy platform.
