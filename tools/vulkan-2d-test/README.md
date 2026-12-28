@@ -5,9 +5,30 @@ production Vulkan 2D and 3D shaders. It creates a compute device without a
 surface. It opens no windows or audio devices and reads no ROM, BIOS, input or
 save files. The fixtures use synthetic scanline state and geometry.
 
+The test links against the Vulkan loader and needs a Vulkan 1.3 device with a
+compute queue. Build it explicitly with `ENABLE_VULKAN_2D_TESTS` enabled.
+
+## Linux
+
+Use the [Linux Vulkan build environment](../../BUILD.md#experimental-vulkan-display-on-linux).
+On Ubuntu, `libvulkan-dev` provides the loader library for linking and
+`vulkan-validationlayers` provides `VK_LAYER_KHRONOS_validation`.
+Build and run from the repository root.
+
+```bash
+cmake -S . -B build-vulkan -DENABLE_VULKAN=ON -DENABLE_VULKAN_2D_TESTS=ON
+cmake --build build-vulkan --target vulkan-2d-test --parallel 2
+env -u MELONDS_VULKAN_3D_SCALE \
+  VK_LAYER_VALIDATE_SYNC=1 \
+  VK_LAYER_SYNCVAL_SHADER_ACCESSES_HEURISTIC=1 \
+  VK_LOADER_LAYERS_DISABLE='~implicit~' \
+  ./build-vulkan/vulkan-2d-test
+```
+
+## Windows
+
 Use the normal Windows Vulkan build environment with the Vulkan loader import
-library installed. The import library is linked only into the test executable.
-Configure with the additional test option, then explicitly request the target.
+library installed.
 
 ```powershell
 cmake -S . -B build -DENABLE_VULKAN=ON -DENABLE_VULKAN_2D_TESTS=ON
@@ -19,7 +40,11 @@ $env:VK_LOADER_LAYERS_DISABLE = "~implicit~"
 ```
 
 Multi-configuration generators may place the executable under a configuration
-directory. The harness enables `VK_LAYER_KHRONOS_validation` when installed.
+directory.
+
+## Validation and coverage
+
+The harness enables `VK_LAYER_KHRONOS_validation` when installed.
 For a separate layer installation set `VK_ADD_LAYER_PATH` to the directory
 containing its JSON manifest. Check the reported validation status as well as
 the final exit code. The shader-access setting adds checks based on static

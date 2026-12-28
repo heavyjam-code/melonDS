@@ -25,6 +25,49 @@
    cmake --build build -j$(nproc --all)
    ```
 
+### Experimental Vulkan display on Linux
+
+Vulkan is off by default. In addition to the Linux build dependencies above,
+use CMake 3.16 or newer, Vulkan headers 1.3.241 or newer, and a shader
+compiler targeting `vulkan1.3`. The Linux frontend needs X11 and EGL
+development libraries. Vulkan surface creation also uses the Qt GUI private
+headers included in the Ubuntu dependencies above. On Ubuntu 24.04, install
+these packages to build with Vulkan and the default Wayland support.
+
+```bash
+sudo apt install libx11-dev libegl-dev libwayland-dev libvulkan-dev glslang-tools
+cmake -S . -B build-vulkan -DENABLE_VULKAN=ON
+cmake --build build-vulkan --parallel
+```
+
+Add `-DENABLE_OGLRENDERER=OFF` to disable OpenGL 3D rendering while keeping
+the OpenGL display backend and Vulkan support available.
+
+`glslang-tools` provides `glslangValidator`. The `glslc` package is an
+alternative. To use a Vulkan SDK, set `VULKAN_SDK` before configuring CMake.
+
+At runtime melonDS opens `libvulkan.so.1` (`libvulkan1` on Ubuntu). Use a
+Vulkan 1.3 driver for your GPU and desktop session. On Ubuntu with a
+Mesa-supported GPU, install `mesa-vulkan-drivers`. If Vulkan cannot start,
+melonDS falls back to native display.
+
+- For X11 or XWayland, run `QT_QPA_PLATFORM=xcb ./build-vulkan/melonDS`.
+- For native Wayland, keep `-DENABLE_WAYLAND=ON` (the default). This build
+  needs the Wayland client development library. At runtime, install the Qt
+  Wayland platform plugin (`qt6-wayland` on Ubuntu, or `qtwayland5` for a Qt 5
+  build). From a Wayland session, run
+  `QT_QPA_PLATFORM=wayland ./build-vulkan/melonDS`. For an X11-only build,
+  configure with `-DENABLE_WAYLAND=OFF`.
+
+In **Config → Video settings**, choose **Software** as the renderer and
+**Vulkan (experimental)** as the display backend. Enable additional Vulkan
+experiments individually in the same dialog.
+[Vulkan setup and tests](VULKAN_RENDERER_PLAN.md#try-the-vulkan-backend)
+
+To build and run the optional `vulkan-2d-test` target, add
+`-DENABLE_VULKAN_2D_TESTS=ON` to the configure command and follow the
+[offscreen test instructions](tools/vulkan-2d-test/README.md#linux).
+
 ## Windows
 1. Install [MSYS2](https://www.msys2.org/)
 2. Open the MSYS2 terminal from the Start menu:
@@ -67,9 +110,9 @@ cmake --build build-vulkan
 ```
 
 The Vulkan SDK is also supported. Set `VULKAN_SDK` before running CMake so it
-can find the headers and `glslc`, `glslangValidator` or `glslang`. A Vulkan
-1.3 device is required at runtime. In **Config → Video settings**, select
-**Software** and **Vulkan (experimental)**. Enable additional experiments
+can find Vulkan headers 1.3.241 or newer and `glslc`, `glslangValidator` or
+`glslang`. A Vulkan 1.3 device is required at runtime. In **Config → Video
+settings**, select **Software** and **Vulkan (experimental)**. Enable additional experiments
 individually in the same dialog. Vulkan compute 3D requires Vulkan 2D and
 defaults to native resolution. For optional 2× 3D supersampling, set
 `MELONDS_VULKAN_3D_SCALE=2` before launch. Use the default 1× scale when
@@ -77,7 +120,7 @@ checking exact guest capture data. [Vulkan setup and tests](VULKAN_RENDERER_PLAN
 
 The optional offscreen renderer test also needs the Vulkan import library.
 Configure with `-DENABLE_VULKAN=ON -DENABLE_VULKAN_2D_TESTS=ON` and build
-`vulkan-2d-test` explicitly. [Verification scope](VULKAN_RENDERER_PLAN.md#verification-to-date)
+`vulkan-2d-test` explicitly. [Verification scope](VULKAN_RENDERER_PLAN.md#high-resolution-renderer-verification)
 
 ## macOS
 1. Install the [Homebrew Package Manager](https://brew.sh)

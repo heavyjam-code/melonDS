@@ -1397,6 +1397,10 @@ void SoftRenderer3D::RenderPolygonScanline(RendererPolygon* rp, s32 y)
 
 void SoftRenderer3D::RenderScanline(s32 y, int npolys)
 {
+    // A shadow can cover this row even when no mask has been drawn on it.
+    memset(&StencilBuffer[256 * (y&0x1)], 0, 256);
+    PrevIsShadowMask = false;
+
     for (int i = 0; i < npolys; i++)
     {
         RendererPolygon* rp = &PolygonList[i];

@@ -252,6 +252,7 @@ private:
 #undef DECLARE
     VkPhysicalDeviceMemoryProperties MemoryProperties {};
     VkDeviceSize MaxAllocationSize {}, MaxBufferSize {}, StorageLimit {};
+    u64 SceneWaitTimeout = 500'000'000; // ns
     u32 SpanLimit = 0;
     u32 BoundIndices = 0;
     VkCommandPool CommandPool {};
@@ -337,6 +338,9 @@ void Vulkan3D::LoadFunctions()
                                                          &maintenance4};
     VkPhysicalDeviceProperties2 properties {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &maintenance3};
     vkGetPhysicalDeviceProperties2(View.physicalDevice, &properties);
+    // Software drivers can compile new shader variants during the submission.
+    if (properties.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU)
+        SceneWaitTimeout = 5'000'000'000;
     const auto& limits = properties.properties.limits;
     MaxAllocationSize = maintenance3.maxMemoryAllocationSize;
     MaxBufferSize = std::min(MaxAllocationSize, maintenance4.maxBufferSize);
@@ -1232,8 +1236,7 @@ void Vulkan3D::FinishRendering()
     // Keep line 215 asynchronous. Wait only for this scene, on the first
     // consumer or before reusing/destroying resources, never for presentation.
     LatencyTrace::Mark("vk3d.wait.begin");
-    constexpr uint64_t timeout = 500'000'000; // ns
-    const VkResult result = vkWaitForFences(Device, 1, &Fence, VK_TRUE, timeout);
+    const VkResult result = vkWaitForFences(Device, 1, &Fence, VK_TRUE, SceneWaitTimeout);
     LatencyTrace::Mark("vk3d.wait.end");
     Pending = result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST;
     if (result != VK_SUCCESS)

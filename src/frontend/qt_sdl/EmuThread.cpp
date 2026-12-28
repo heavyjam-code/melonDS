@@ -57,8 +57,11 @@
 
 #include "EmuInstance.h"
 
-#ifdef VULKAN_ENABLED
+#if defined(VULKAN_ENABLED) && defined(_WIN32)
 #include <qt_windows.h>
+#endif
+
+#ifdef VULKAN_ENABLED
 #include <chrono>
 #include "FramePacer.h"
 #include "Vulkan2D.h"
@@ -703,7 +706,7 @@ void EmuThread::sendMessage(Message msg, std::optional<MessageType> first)
     }
     if (!msg.complete) return;
 
-#ifdef VULKAN_ENABLED
+#if defined(VULKAN_ENABLED) && defined(_WIN32)
     // Boot, save and pause still require a synchronous result. A Win32
     // swapchain call can synchronously message the HWND owner while it waits.
     // Service sent messages only, without re-entering queued Qt UI actions.
@@ -1125,12 +1128,14 @@ void EmuThread::updateRenderer()
                 nds->SetRenderer(std::move(renderer));
                 break;
             }
+#ifdef OGLRENDERER_ENABLED
             case renderer3D_OpenGL:
                 nds->SetRenderer(std::make_unique<GLRenderer>(*nds, false));
                 break;
             case renderer3D_OpenGLCompute:
                 nds->SetRenderer(std::make_unique<GLRenderer>(*nds, true));
                 break;
+#endif
             default: __builtin_unreachable();
         }
     }
@@ -1148,8 +1153,10 @@ void EmuThread::updateRenderer()
     switch (videoRenderer)
     {
     case renderer3D_Software:      LatencyTrace::Mark("video.renderer.software"); break;
+#ifdef OGLRENDERER_ENABLED
     case renderer3D_OpenGL:        LatencyTrace::Mark("video.renderer.opengl"); break;
     case renderer3D_OpenGLCompute: LatencyTrace::Mark("video.renderer.opengl_compute"); break;
+#endif
     }
 }
 

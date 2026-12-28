@@ -1,7 +1,7 @@
 # Low-latency Vulkan renderer for melonDS
 
-The Windows desktop frontend includes a Vulkan presenter, host timing
-instrumentation, and opt-in scheduling, 2D and compute 3D experiments.
+The desktop frontend offers Vulkan presentation on Windows and Linux, with
+host timing instrumentation and opt-in scheduling, 2D and compute 3D experiments.
 Vulkan compute 3D supports internal resolutions up to 2048 × 1536 per screen.
 Physical latency and normal desktop gameplay remain release checks.
 
@@ -15,9 +15,11 @@ VBlank, before the next frame's 3D workload enters the GPU queue.
 
 ## Try the Vulkan backend
 
-1. Build the Windows frontend with `-DENABLE_VULKAN=ON` and a Vulkan
-   1.3 shader compiler. The presenter loads `vulkan-1.dll` at runtime.
-   [Vulkan build instructions](BUILD.md#experimental-vulkan-display)
+1. Build with `-DENABLE_VULKAN=ON` and a shader compiler that targets
+   Vulkan 1.3. The presenter loads `libvulkan.so.1` on Linux and
+   `vulkan-1.dll` on Windows at runtime.
+   [Linux build instructions](BUILD.md#experimental-vulkan-display-on-linux) ·
+   [Windows build instructions](BUILD.md#experimental-vulkan-display)
 2. In **Config → Video settings**, choose **Software** as the renderer and
    **Vulkan (experimental)** as the display backend. Existing settings retain
    their display backend by default.
@@ -25,9 +27,18 @@ VBlank, before the next frame's 3D workload enters the GPU queue.
    and **Vulkan compute 3D**, then select **Internal 3D resolution**.
    Early presentation and frame pacing are independent of resolution.
 4. To request the installed `VK_LAYER_KHRONOS_validation` layer, set
-   `$env:MELONDS_VULKAN_VALIDATION = "1"` before launching melonDS. The
-   validation run used `$env:VK_LOADER_LAYERS_DISABLE = "~implicit~"` to
-   disable implicit overlays.
+   `MELONDS_VULKAN_VALIDATION=1` before launching melonDS. Launch with
+   synchronization validation from an X11 or XWayland session on Linux.
+
+   ```bash
+   MELONDS_VULKAN_VALIDATION=1 VK_LAYER_VALIDATE_SYNC=1 QT_QPA_PLATFORM=xcb \
+     ./build-vulkan/melonDS
+   ```
+
+   For native Wayland, use `QT_QPA_PLATFORM=wayland` in a Wayland session
+   with a Wayland-enabled build. In PowerShell, set
+   `$env:MELONDS_VULKAN_VALIDATION = "1"`. The Windows verification runs used
+   `$env:VK_LOADER_LAYERS_DISABLE = "~implicit~"` to disable implicit overlays.
 5. For a short timing capture, set `MELONDS_LATENCY_TRACE` to an absolute CSV
    path before launching melonDS. In PowerShell, use
    `$env:MELONDS_LATENCY_TRACE = "C:\traces\melonDS.csv"` with an existing
@@ -106,6 +117,27 @@ with software rendering.
 
 ### Reproducing checks
 
+Test X11 and native Wayland separately with the validation layer enabled.
+Run the [pattern ROM](tools/latency-test/README.md#latency-test-rom) with
+software rendering and Vulkan display. Check both screens during resize,
+fullscreen entry and exit, and with a second window open. On native Wayland,
+also check the following.
+
+- Enter fullscreen with the configured **Toggle fullscreen** hotkey. Press
+  **F10** to reveal the menu bar, then use **Config → Video settings** to
+  switch the display backend to **Native** and back to **Vulkan (experimental)**.
+  Disable FPS title updates if your setup supports it. Press DS **A** and
+  confirm both screens respond while still fullscreen, without resizing or
+  moving the window.
+- Clear **Pause emulation when window is not in focus** in
+  **Config → Interface settings**. While the ROM runs, use the desktop's
+  hide and restore controls, where available, to hide and show the main window
+  several times. Verify both screens return and respond to DS **A** after each
+  restore, then check that the window closes normally.
+
+Review the log for validation errors and for an unexpected native fallback.
+[Linux verification results](#linux-verification)
+
 For a deterministic response on both screens, run the pattern ROM and press
 DS A. For pixel and capture comparisons, record fresh, matched runs of the
 2D and 3D regression scenes with `MELONDS_FRAME_HASHES=1` and change one
@@ -114,6 +146,7 @@ hashes and can check early presentation ordering. Hashing adds CPU work, so
 use separate traces for timing. The recorder drops new events after the
 in-memory buffer fills. [Test ROMs and trace checker](tools/latency-test/README.md)
 
+For the Linux offscreen suite, use the [Linux test commands](tools/vulkan-2d-test/README.md#linux).
 For the offscreen renderer checks in MSYS2 MinGW, use the Vulkan build
 environment above and add the loader import library and validation layers.
 
@@ -222,6 +255,24 @@ driver reported underruns, so real audio continuity remains unverified.
    frame, such as `shot-w0-f120-top-2048x1536.bmp`. The probe samples the
    presenter's textures before layout, filtering and OSD. Check for missing
    frames and keep these readbacks disabled in timing runs.
+
+## Linux verification
+
+On Linux Mint 22.3, the offscreen suite passed on AMD Radeon 890M (RADV) and
+Mesa lavapipe with Khronos validation enabled and zero Vulkan validation
+errors. Both runs passed the native 3D fixtures, matched 1,179,648 pixels
+for each 3D renderer, and checked both screen layers at 1×, 2×, 4× and 8×.
+
+The Qt 6.4.2 Release build passed two full runs of the 17-case frontend
+suite in isolated Xvfb, XWayland and native Weston sessions. The suite
+covered visible controls, resize and HiDPI, two windows, live backend
+changes, hide and show, and native display fallback with the Vulkan loader
+or driver unavailable. Six focused Wayland fullscreen checks passed, as did
+rapid hide/show with a 400 ms presentation delay and settled hide/show with
+a 3,500 ms delay. Both delayed cases restored visibility and closed normally.
+Two timing settings passed synthetic checks, including duplicate-frame
+skipping. X11 hardware presentation was tested through XWayland.
+Physical-screen and latency checks remain open on Linux.
 
 ## Earlier native and 2× supersampling results
 
@@ -393,8 +444,9 @@ Measure the time saved by changing submission order.
   swapchain per window. The GUI thread owns window lifetime. The emulation
   thread owns submission and presentation on a single graphics/compute queue.
   Avoid another thread queue between emulation and display.
-- Use the native window handle and `vkCreateWin32SurfaceKHR`. The current
-  [Qt dependency selection](vcpkg.json#L37) does not request Qt Vulkan support.
+- Use native window handles for Vulkan surfaces. Windows uses
+  `vkCreateWin32SurfaceKHR`. On Linux, Qt `xcb` uses `vkCreateXlibSurfaceKHR`
+  and native Qt Wayland uses `vkCreateWaylandSurfaceKHR` when enabled.
   Compare the existing child-window arrangement with a monitor-sized top-level
   borderless surface. Draw the OSD and splash inside the presented image.
 - Replace synchronous GUI waits in Vulkan lifecycle paths with requests and
@@ -523,7 +575,7 @@ pending captures before savestates and renderer changes. Compare against
 | Phase | Implementation | Coverage and remaining exit checks |
 | --- | --- | --- |
 | 0. Baseline | Buffered CPU trace and analyzer for native, OpenGL and Vulkan presentation. | Guest and host API events are traced. Correlation with a physical press and optical response remains open. |
-| 1. Presenter | Optional Win32 Vulkan, software uploads, one submission slot per window, layout, filtering and OSD. | Isolated validation, pixel checks, resize, multiple windows, live switching and standalone touch mapping passed. Check fullscreen, real touch delivery and live DPI changes on the active desktop. |
+| 1. Presenter | Optional Vulkan on Win32, X11 and native Wayland, with software uploads, one submission slot per window, layout, filtering and OSD. | Windows isolated validation, pixel checks, resize, multiple windows, live switching and standalone touch mapping passed. Check fullscreen, real touch delivery and live DPI changes on the active desktop. |
 | 2. Scheduling | Primary-first serial presentation on a shared queue with optional combined presents. Opt-in deadline pacing and early presentation can retry at the normal frame boundary. | Isolated traces matched pixels and checked ordering and duplicate presents. Verify pacing and one present per eligible frame on the active desktop with uninterrupted audio. |
 | 3. 2D | Native DS layer evaluation, per-sample 3D composition for display and synchronous native guest capture. | Earlier native tests covered scanline changes, brightness, routing and all capture sizes. Extend comparisons to mixed 2D and 3D layers at each scale. |
 | 4. 3D | Opt-in Vulkan compute rasterization at 1×, 2×, 4× or 8× with a separate native resolve above 1×. | Earlier native offscreen cases matched software. The earlier normalized OpenGL Compute comparison found an engine A difference in the 2D scene. Check depth, shadow, fog, transparency and repeated scenes across scales. |

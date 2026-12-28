@@ -13,10 +13,15 @@ find_program(VULKAN_GLSL_COMPILER
     DOC "GLSL to SPIR-V compiler, either glslc or glslangValidator")
 
 if (NOT VULKAN_HEADERS_INCLUDE_DIR OR NOT VULKAN_GLSL_COMPILER)
+    if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        set(VULKAN_PACKAGE_HINT "On Debian or Ubuntu, install libvulkan-dev and either glslc or glslang-tools. ")
+    else()
+        set(VULKAN_PACKAGE_HINT "On MSYS2, install <prefix>-vulkan-headers and <prefix>-shaderc (or <prefix>-glslang). ")
+    endif()
     message(FATAL_ERROR
         "ENABLE_VULKAN needs the Vulkan headers and either glslc or glslangValidator.\n"
         "Headers: ${VULKAN_HEADERS_INCLUDE_DIR}\nCompiler: ${VULKAN_GLSL_COMPILER}\n"
-        "On MSYS2, install <prefix>-vulkan-headers and <prefix>-shaderc (or <prefix>-glslang). "
+        "${VULKAN_PACKAGE_HINT}"
         "Otherwise, install the Vulkan SDK and set the VULKAN_SDK environment variable, or set "
         "VULKAN_HEADERS_INCLUDE_DIR and VULKAN_GLSL_COMPILER directly.")
 endif()
@@ -63,6 +68,10 @@ target_sources(melonDS PRIVATE
 )
 target_include_directories(melonDS PRIVATE "${VULKAN_SHADER_DIR}")
 target_compile_definitions(melonDS PRIVATE VULKAN_ENABLED)
+
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND ENABLE_WAYLAND)
+    target_link_libraries(melonDS PRIVATE Wayland::Client)
+endif()
 
 # With MSYS2, the headers are in the compiler's default include directory. Passing that one
 # explicitly breaks the C++ standard library's #include_next.

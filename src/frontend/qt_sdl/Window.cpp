@@ -41,6 +41,7 @@
 #include <QVector>
 #include <QCommandLineParser>
 #include <QDesktopServices>
+#include <QPointer>
 
 #include "main.h"
 #include "CheatsDialog.h"
@@ -956,13 +957,125 @@ void MainWindow::createScreenPanel(bool nativeFallback)
 #ifdef VULKAN_ENABLED
 void MainWindow::releaseVulkan()
 {
+#if defined(WAYLAND_ENABLED) && !defined(_WIN32) && !defined(__APPLE__)
+    waylandSurfaceSuspended = false;
+#endif
     if (!vulkanPanel) return;
     // Qt defers QWidget deletion on close. Drop the swapchain now, while
-    // the HWND is valid and the instance's presentation queue is quiescent.
-    QMutexLocker deviceLock(&emuInstance->vulkanRenderMutex);
-    delete vulkanPanel;
+    // the native window is valid and the instance's presentation queue is quiescent.
+    QMutexLocker deviceLock(emuInstance ? &emuInstance->vulkanRenderMutex : nullptr);
+    ScreenPanelVulkan* old = vulkanPanel;
     panel = nullptr;
     vulkanPanel = nullptr;
+    delete old;
+}
+
+#if defined(WAYLAND_ENABLED) && !defined(_WIN32) && !defined(__APPLE__)
+void MainWindow::setVisible(bool visible)
+{
+    if (!visible)
+    {
+        if (emuInstance && vulkanPanel && vulkanPanel->isWayland() && !waylandSurfaceSuspended)
+        {
+            if (waylandHidePending)
+                return;
+            waylandHidePending = true;
+            hideWaylandVulkanWindow();
+            return;
+        }
+        QMainWindow::setVisible(false);
+        return;
+    }
+
+    if (waylandHidePending)
+    {
+        waylandHidePending = false;
+        QMainWindow::setVisible(true);
+        return;
+    }
+
+    QMainWindow::setVisible(true);
+
+    if (waylandSurfaceSuspended && !waylandRestorePending)
+    {
+        waylandRestorePending = true;
+        QMetaObject::invokeMethod(this, [win = QPointer<MainWindow>(this)]
+        {
+            if (!win)
+                return;
+            win->waylandRestorePending = false;
+            win->restoreWaylandVulkanPanel();
+        }, Qt::QueuedConnection);
+    }
+}
+
+void MainWindow::hideWaylandVulkanWindow()
+{
+    if (!waylandHidePending || !emuInstance)
+    {
+        waylandHidePending = false;
+        return;
+    }
+    if (!vulkanPanel || !vulkanPanel->isWayland() || waylandSurfaceSuspended)
+    {
+        waylandHidePending = false;
+        QMainWindow::setVisible(false);
+        return;
+    }
+
+    EmuInstance::VideoChange change;
+    if (change.deferIfDrawing(emuInstance, this, [this] { hideWaylandVulkanWindow(); }))
+        return;
+
+    if (!waylandHidePending || !emuInstance)
+    {
+        waylandHidePending = false;
+        return;
+    }
+    waylandHidePending = false;
+
+    if (vulkanPanel && vulkanPanel->isWayland() && !waylandSurfaceSuspended)
+    {
+        // Tear down the Wayland child surface before QMainWindow hides and destroys
+        // its top-level wl_surface, so Qt cannot reposition an orphaned subsurface on show.
+        QMutexLocker deviceLock(&emuInstance->vulkanRenderMutex);
+        vulkanPanel->suspendWaylandSurface();
+        waylandSurfaceSuspended = true;
+    }
+    QMainWindow::setVisible(false);
+}
+
+void MainWindow::restoreWaylandVulkanPanel()
+{
+    if (!emuInstance || !waylandSurfaceSuspended || !isVisible()) return;
+
+    EmuInstance::VideoChange change;
+    if (change.deferIfDrawing(emuInstance, this, [this] { restoreWaylandVulkanPanel(); }))
+        return;
+
+    if (!waylandSurfaceSuspended || !isVisible()) return;
+
+    auto prevDevice = emuInstance->vulkanDevice.lock();
+    waylandSurfaceSuspended = false;
+    createScreenPanel();
+    if (windowID == 0 && (!vulkanPanel || (prevDevice && emuInstance->vulkanDevice.lock() != prevDevice)))
+        emuThread->updateVideoSettings();
+}
+#endif
+
+void MainWindow::recreateVulkanPanel()
+{
+    if (!emuInstance || !vulkanPanel) return;
+    EmuInstance::VideoChange change;
+    if (change.deferIfDrawing(emuInstance, vulkanPanel, [this] { recreateVulkanPanel(); }))
+        return;
+
+    // Keep the shared device alive across panel replacement so secondary windows
+    // and Vulkan 2D/3D renderers stay attached when recreating a Wayland subsurface.
+    auto keepDevice = emuInstance->vulkanDevice.lock();
+    createScreenPanel();
+    if (windowID == 0 && (!vulkanPanel || emuInstance->vulkanDevice.lock() != keepDevice))
+        emuThread->updateVideoSettings();
 }
 
 void MainWindow::fallbackFromVulkan()

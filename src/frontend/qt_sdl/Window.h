@@ -94,6 +94,9 @@ public:
 
     void loadRecentFilesMenu(bool loadcfg);
     //void updateVideoSettings(bool glchange);
+#if defined(VULKAN_ENABLED) && defined(WAYLAND_ENABLED) && !defined(_WIN32) && !defined(__APPLE__)
+    void setVisible(bool visible) override;
+#endif
 
 protected:
     void keyPressEvent(QKeyEvent* event) override;
@@ -214,7 +217,15 @@ private:
     friend class ScreenPanelVulkan;
     friend class EmuInstance;
     void releaseVulkan();
+    void recreateVulkanPanel();
     void fallbackFromVulkan();
+#if defined(WAYLAND_ENABLED) && !defined(_WIN32) && !defined(__APPLE__)
+    void hideWaylandVulkanWindow();
+    void restoreWaylandVulkanPanel();
+    bool waylandHidePending = false;
+    bool waylandSurfaceSuspended = false;
+    bool waylandRestorePending = false;
+#endif
     ScreenPanelVulkan* vulkanPanel = nullptr;
 #endif
 

@@ -23,14 +23,23 @@
 #include "Screen.h"
 #include "VulkanDeviceView.h"
 
+#include <atomic>
+#include <QMetaObject>
+#include <QPointer>
+#include <QWindow>
 #include <vector>
 
 class ScreenPanelVulkan final : public ScreenPanel
 {
 public:
     explicit ScreenPanelVulkan(MainWindow* parent);
+    ~ScreenPanelVulkan() override;
 
     bool initialize(std::shared_ptr<VulkanPresenter::Device>& device);
+    bool isWayland() const { return windowType == WindowInfo::Type::Wayland; }
+#if defined(WAYLAND_ENABLED) && !defined(_WIN32) && !defined(__APPLE__)
+    void suspendWaylandSurface();
+#endif
     void refreshScene();
     void drawScreen() override;
     bool prepareFrame();
@@ -45,8 +54,18 @@ private:
     QPaintEngine* paintEngine() const override { return nullptr; }
     void paintEvent(QPaintEvent*) override {}
     bool event(QEvent* event) override;
+    bool eventFilter(QObject* watched, QEvent* event) override;
     void setupScreenLayout() override;
     void osdRenderItem(OSDItem* item) override;
+    void clearScene();
+    void watchNativeWindow();
+    void unwatchNativeWindow();
+    bool hasSurfaceChanged();
+    void handleSurfaceActivity();
+    void scheduleRecreatePanel();
+#if defined(WAYLAND_ENABLED) && !defined(_WIN32) && !defined(__APPLE__)
+    void commitWaylandParentSurface();
+#endif
     bool buildLayers(VulkanPresenter::BatchItem& item);
     bool getContentVersions(melonDS::DuplicateFramePolicy::Frame& frame);
     void reportPixelFallback(bool rejected);
@@ -87,13 +106,22 @@ private:
     std::unique_ptr<VulkanPresenter> presenter;
     // The presenter owns the device. Use its identity only for batching.
     const VulkanPresenter::Device* deviceId = nullptr;
+    WindowInfo::Type windowType = WindowInfo::Type::Surfaceless;
+    void* activeDisplayConnection = nullptr;
+    void* activeWindowHandle = nullptr;
+    void* activeParentSurface = nullptr;
+    QPointer<QWindow> watchedWindow;
+    QPointer<QWindow> watchedTopLevelWindow;
+    QMetaObject::Connection screenChangedConnection;
+    bool recreatePending = false;
     VulkanFrameSource submittedSource;
     std::shared_ptr<const Scene> submittedScene;
     std::vector<VulkanPresenter::Layer> layers;
     melonDS::DuplicateFramePolicy duplicates;
     melonDS::PixelVersions pixelVersions;
-    bool failed = false;
+    std::atomic<bool> failed {false};
     bool rejectionReported = false;
+    bool parentCommitRequested = false;
 };
 
 #endif // SCREENPANELVULKAN_H

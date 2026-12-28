@@ -186,11 +186,12 @@ bool TestVulkan3D(const VulkanDeviceView& view)
     compare("alpha-only fog with AA and edge marking");
 
     scene.RenderDispCnt = 8;
-    Rectangle(scene, 0, 32, 32, 120, 100, 0x3F, 31, 400);
+    // The shadow crosses both ends of the mask, exercising stencil reset between rows.
+    Rectangle(scene, 0, 32, 32, 120, 130, 0x3F, 31, 400);
     Rectangle(scene, 1, 40, 48, 120, 105, 0x3F0000, 31, 800, 3);
     scene.PolygonRAM[1].IsShadowMask = true;
     scene.PolygonRAM[1].Attr &= 0x00FFFFFFu;
-    Rectangle(scene, 2, 10, 20, 180, 110, 0x3F00, 15, 100, 3);
+    Rectangle(scene, 2, 10, 20, 180, 140, 0x3F00, 15, 100, 3);
     scene.PolygonRAM[2].IsShadow = true;
     compare("shadow mask and shadow");
     Rectangle(scene, 0, 10, 20, 172, 126, 0x3F3F3F, 31, 500, 2);

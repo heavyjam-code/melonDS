@@ -16,6 +16,7 @@
     with melonDS. If not, see http://www.gnu.org/licenses/.
 */
 
+#ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -23,11 +24,28 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#define VK_USE_PLATFORM_WIN32_KHR
+#else
+#include <dlfcn.h>
+#include <unistd.h>
+#endif
 
 // The loader is opened at runtime, so that melonDS still starts without it
 #define VK_NO_PROTOTYPES
-#define VK_USE_PLATFORM_WIN32_KHR
 #include <vulkan/vulkan.h>
+
+#ifndef _WIN32
+// These are the same types as in Xlib.h, which would also define macros like Status, None and
+// Success. The platform headers of Vulkan don't need anything else, so there's no dependency on
+// the ones of X11 and Wayland either.
+typedef struct _XDisplay Display;
+typedef unsigned long Window;
+typedef unsigned long VisualID;
+#include <vulkan/vulkan_xlib.h>
+#ifdef WAYLAND_ENABLED
+#include <vulkan/vulkan_wayland.h>
+#endif
+#endif
 
 #ifndef VK_EXT_swapchain_maintenance1
 #error "The Vulkan headers are too old, version 1.3.241 or newer is required"
@@ -42,6 +60,7 @@
 #include <cstring>
 #include <iterator>
 #include <string>
+#include <utility>
 #include <vector>
 
 #ifdef MELONDS_VULKAN_PROBE
@@ -52,6 +71,7 @@
 #include "VulkanDeviceView.h"
 #include "VulkanPresenter.h"
 
+#include "duckstation/window_info.h"
 #include "LatencyTrace.h"
 #include "Platform.h"
 #include "xxhash/xxhash.h"
@@ -91,6 +111,13 @@ constexpr uint64_t kTeardownTimeout = 500'000'000; // ns
 // Anything larger than this is not a plausible pipeline cache.
 constexpr uint64_t kMaxPipelineCacheSize = 256 * 1024 * 1024;
 
+// Whether to replace swapchains which are suboptimal despite having the right size.
+#ifdef _WIN32
+constexpr bool kReplaceSuboptimal = false;
+#else
+constexpr bool kReplaceSuboptimal = true;
+#endif
+
 // The GPU time of each frame in nanoseconds, by window. The value is taken by the time, and
 // labels have to be static.
 constexpr const char* kGpuTimeLabels[] =
@@ -108,7 +135,6 @@ constexpr const char* kGpuCopyLabels[][2] =
 
 #define VULKAN_INSTANCE_FUNCTIONS(X) \
     X(vkCreateDevice) \
-    X(vkCreateWin32SurfaceKHR) \
     X(vkDestroyInstance) \
     X(vkDestroySurfaceKHR) \
     X(vkEnumerateDeviceExtensionProperties) \
@@ -207,12 +233,20 @@ struct Loader
     Loader()
     {
         // This is never unloaded, some drivers don't cope well with that.
+#ifdef _WIN32
         HMODULE lib = LoadLibraryExW(L"vulkan-1.dll", nullptr, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
         if (!lib)
             return;
 
         vkGetInstanceProcAddr = reinterpret_cast<PFN_vkGetInstanceProcAddr>(
             reinterpret_cast<void*>(GetProcAddress(lib, "vkGetInstanceProcAddr")));
+#else
+        void* lib = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
+        if (!lib)
+            return;
+
+        vkGetInstanceProcAddr = reinterpret_cast<PFN_vkGetInstanceProcAddr>(dlsym(lib, "vkGetInstanceProcAddr"));
+#endif
         if (!vkGetInstanceProcAddr)
             return;
 
@@ -331,12 +365,42 @@ bool IsOutOfMemory(VkResult res)
     return res == VK_ERROR_OUT_OF_HOST_MEMORY || res == VK_ERROR_OUT_OF_DEVICE_MEMORY;
 }
 
+#ifdef _WIN32
 std::wstring ToWide(const std::string& str)
 {
     int length = MultiByteToWideChar(CP_UTF8, 0, str.data(), int(str.size()), nullptr, 0);
     std::wstring out(size_t(length), L'\0');
     MultiByteToWideChar(CP_UTF8, 0, str.data(), int(str.size()), out.data(), length);
     return out;
+}
+#endif
+
+unsigned long GetProcessNumber()
+{
+#ifdef _WIN32
+    return GetCurrentProcessId();
+#else
+    return static_cast<unsigned long>(getpid());
+#endif
+}
+
+// Replaces the target in a single step. The paths are UTF-8, and have to be in the same directory.
+bool MoveOverFile(const std::string& source, const std::string& target)
+{
+#ifdef _WIN32
+    return MoveFileExW(ToWide(source).c_str(), ToWide(target).c_str(), MOVEFILE_REPLACE_EXISTING);
+#else
+    return rename(source.c_str(), target.c_str()) == 0;
+#endif
+}
+
+void RemoveFile(const std::string& path)
+{
+#ifdef _WIN32
+    DeleteFileW(ToWide(path).c_str());
+#else
+    unlink(path.c_str());
+#endif
 }
 
 // Unless specified otherwise, the output of a failed Vulkan call is undefined. This makes
@@ -347,6 +411,34 @@ VkResult Created(VkResult res, T& handle)
     if (res != VK_SUCCESS)
         handle = VK_NULL_HANDLE;
     return res;
+}
+
+// The instance extension which creates surfaces for this type of window, null if there is none.
+const char* GetSurfaceExtension(WindowInfo::Type type)
+{
+    switch (type)
+    {
+#ifdef _WIN32
+        case WindowInfo::Type::Win32: return VK_KHR_WIN32_SURFACE_EXTENSION_NAME;
+#else
+        case WindowInfo::Type::X11: return VK_KHR_XLIB_SURFACE_EXTENSION_NAME;
+#ifdef WAYLAND_ENABLED
+        case WindowInfo::Type::Wayland: return VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME;
+#endif
+#endif
+        default: return nullptr;
+    }
+}
+
+// F is the type of the function with this name. It's only available if its extension was enabled,
+// which isn't the case if the instance was created for another type of window.
+template<typename F, typename Info>
+VkResult CreateSurface(VkInstance instance, const char* name, const Info& info, VkSurfaceKHR& surface)
+{
+    auto create = reinterpret_cast<F>(GetLoader().vkGetInstanceProcAddr(instance, name));
+    if (!create)
+        return VK_ERROR_EXTENSION_NOT_PRESENT;
+    return Created(create(instance, &info, nullptr, &surface), surface);
 }
 
 // Device extensions which can be used to measure or reduce latency, for diagnostics. Each of the
@@ -492,7 +584,8 @@ struct VulkanPresenter::Device
     // Destroys the orphans which are no longer in use.
     void releaseOrphans(uint64_t timeout);
 
-    bool createInstance();
+    // Windows which share the device have to be of the same type.
+    bool createInstance(WindowInfo::Type windowType);
     bool createDevice(VkSurfaceKHR surface);
 
     // Returns the queue family to use, or -1 if the device isn't suitable.
@@ -524,8 +617,15 @@ struct VulkanPresenter::Device
     }
 };
 
-bool VulkanPresenter::Device::createInstance()
+bool VulkanPresenter::Device::createInstance(WindowInfo::Type windowType)
 {
+    const char* surfaceExtension = GetSurfaceExtension(windowType);
+    if (!surfaceExtension)
+    {
+        Log(LogLevel::Warn, "Vulkan: windows of type %d are not supported\n", int(windowType));
+        return false;
+    }
+
     const Loader& loader = GetLoader();
     uint32_t version = 0;
     if (!loader.valid() || loader.vkEnumerateInstanceVersion(&version) != VK_SUCCESS
@@ -541,7 +641,7 @@ bool VulkanPresenter::Device::createInstance()
     if (!check(res, "vkEnumerateInstanceExtensionProperties"))
         return false;
 
-    std::vector<const char*> extensions = {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_WIN32_SURFACE_EXTENSION_NAME};
+    std::vector<const char*> extensions = {VK_KHR_SURFACE_EXTENSION_NAME, surfaceExtension};
     for (const char* name : extensions)
     {
         if (!HasExtension(available, name))
@@ -681,10 +781,15 @@ int VulkanPresenter::Device::findQueueFamily(VkPhysicalDevice candidate, VkSurfa
     {
         for (uint32_t i = 0; i < families.size(); i++)
         {
+            // With Wayland, Mesa claims that every device supports the surface. If the compositor
+            // can't use images of this one, that's only noticeable by not getting any formats.
             VkBool32 supported = VK_FALSE;
+            uint32_t formatCount = 0;
             if ((families[i].queueFlags & flags) == flags
                 && vkGetPhysicalDeviceSurfaceSupportKHR(candidate, i, surface, &supported) == VK_SUCCESS
-                && supported)
+                && supported
+                && vkGetPhysicalDeviceSurfaceFormatsKHR(candidate, surface, &formatCount, nullptr) == VK_SUCCESS
+                && formatCount)
             {
                 familyProperties = families[i];
                 return int(i);
@@ -1006,7 +1111,7 @@ void VulkanPresenter::Device::savePipelineCache() const
     // Other instances may be reading or writing this file, or this one might get killed. So
     // write a separate file, and only replace the old one once it's complete.
     static std::atomic<unsigned> counter {0};
-    std::string path = pipelineCachePath + "." + std::to_string(GetCurrentProcessId())
+    std::string path = pipelineCachePath + "." + std::to_string(GetProcessNumber())
         + "-" + std::to_string(counter++) + ".tmp";
     Platform::FileHandle* file = Platform::OpenFile(path, Platform::FileMode::Write);
     if (!file)
@@ -1017,11 +1122,10 @@ void VulkanPresenter::Device::savePipelineCache() const
         && Platform::FileFlush(file);
     Platform::CloseFile(file);
 
-    std::wstring source = ToWide(path);
-    if (!written || !MoveFileExW(source.c_str(), ToWide(pipelineCachePath).c_str(), MOVEFILE_REPLACE_EXISTING))
+    if (!written || !MoveOverFile(path, pipelineCachePath))
     {
         Log(LogLevel::Warn, "Vulkan: failed to save the pipeline cache\n");
-        DeleteFileW(source.c_str());
+        RemoveFile(path);
     }
 }
 
@@ -1249,7 +1353,7 @@ struct VulkanPresenter::Impl
     // If this is orphaned, the device owns it instead of the other way around.
     std::shared_ptr<Device> owner;
     Device* device = nullptr;
-    HWND hwnd = nullptr;
+    WindowInfo window;
     bool ok = false;
 
     VkSurfaceKHR surface = VK_NULL_HANDLE;
@@ -1266,6 +1370,10 @@ struct VulkanPresenter::Impl
     bool swapchainInvalid = false;
     // The window might have changed its size.
     bool checkExtent = false;
+    // It still works, but the driver has asked for a new one. Always set along with checkExtent.
+    bool swapchainSuboptimal = false;
+    // The swapchain has replaced a suboptimal one of the same size.
+    bool suboptimalReplaced = false;
     // Whether anything was queued for display since the swapchain was created.
     bool swapchainShown = false;
     uint32_t requestedWidth = 0, requestedHeight = 0;
@@ -1574,12 +1682,46 @@ bool VulkanPresenter::Impl::consumeAbandonedAcquire()
 
 VkResult VulkanPresenter::Impl::createSurface()
 {
-    VkWin32SurfaceCreateInfoKHR info {VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR};
-    info.hinstance = GetModuleHandleW(nullptr);
-    info.hwnd = hwnd;
-    if (!IsWindow(hwnd))
-        return VK_ERROR_SURFACE_LOST_KHR;
-    return Created(device->vkCreateWin32SurfaceKHR(device->instance, &info, nullptr, &surface), surface);
+    switch (window.type)
+    {
+#ifdef _WIN32
+        case WindowInfo::Type::Win32:
+        {
+            VkWin32SurfaceCreateInfoKHR info {VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR};
+            info.hinstance = GetModuleHandleW(nullptr);
+            info.hwnd = static_cast<HWND>(window.window_handle);
+            if (!IsWindow(info.hwnd))
+                return VK_ERROR_SURFACE_LOST_KHR;
+            return CreateSurface<PFN_vkCreateWin32SurfaceKHR>(
+                device->instance, "vkCreateWin32SurfaceKHR", info, surface);
+        }
+#else
+        case WindowInfo::Type::X11:
+        {
+            VkXlibSurfaceCreateInfoKHR info {VK_STRUCTURE_TYPE_XLIB_SURFACE_CREATE_INFO_KHR};
+            info.dpy = static_cast<Display*>(window.display_connection);
+            info.window = static_cast<Window>(reinterpret_cast<uintptr_t>(window.window_handle));
+            if (!info.dpy || !info.window)
+                return VK_ERROR_SURFACE_LOST_KHR;
+            return CreateSurface<PFN_vkCreateXlibSurfaceKHR>(
+                device->instance, "vkCreateXlibSurfaceKHR", info, surface);
+        }
+#ifdef WAYLAND_ENABLED
+        case WindowInfo::Type::Wayland:
+        {
+            VkWaylandSurfaceCreateInfoKHR info {VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR};
+            info.display = static_cast<wl_display*>(window.display_connection);
+            info.surface = static_cast<wl_surface*>(window.window_handle);
+            if (!info.display || !info.surface)
+                return VK_ERROR_SURFACE_LOST_KHR;
+            return CreateSurface<PFN_vkCreateWaylandSurfaceKHR>(
+                device->instance, "vkCreateWaylandSurfaceKHR", info, surface);
+        }
+#endif
+#endif
+        default:
+            return VK_ERROR_EXTENSION_NOT_PRESENT;
+    }
 }
 
 bool VulkanPresenter::Impl::chooseFormat(VkSurfaceFormatKHR& format, VkResult& res)
@@ -1624,7 +1766,12 @@ VulkanPresenter::Impl::Status VulkanPresenter::Impl::prepareSwapchain()
         else
             d.vkDestroySurfaceKHR(d.instance, surface, nullptr);
         surface = VK_NULL_HANDLE;
-        destroyRetiredSwapchains(0);
+        bool released = destroyRetiredSwapchains(0);
+
+        // A Wayland compositor may disconnect clients which attach the same extension to a
+        // surface twice, so the old one has to be gone first.
+        if (!released && window.type == WindowInfo::Type::Wayland)
+            return retry(VK_ERROR_SURFACE_LOST_KHR, "releasing the lost surface");
 
         res = createSurface();
         if (res != VK_SUCCESS)
@@ -1646,7 +1793,8 @@ VulkanPresenter::Impl::Status VulkanPresenter::Impl::prepareSwapchain()
     if (res != VK_SUCCESS)
         return retry(res, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR");
 
-    // On Windows, the swapchain always has to match the window exactly.
+    // On Windows and X11, the swapchain always has to match the window exactly. A Wayland surface
+    // has no size of its own, it gets the one of the swapchain.
     VkExtent2D extent = caps.currentExtent;
     if (extent.width == UINT32_MAX)
     {
@@ -1659,9 +1807,18 @@ VulkanPresenter::Impl::Status VulkanPresenter::Impl::prepareSwapchain()
         return Status::Retry;
 
     checkExtent = false;
+    const bool suboptimal = std::exchange(swapchainSuboptimal, false);
+    bool replaceSuboptimal = false;
     if (swapchain.handle && !swapchainInvalid
         && extent.width == swapchainInfo.imageExtent.width && extent.height == swapchainInfo.imageExtent.height)
-        return Status::Ok;
+    {
+        // With Mesa, a suboptimal swapchain stays like that. Apart from the size, the reason can
+        // be that it can't be displayed directly, but a new one could. That's not certain though,
+        // so if the new one turns out to be suboptimal as well, keep it.
+        replaceSuboptimal = kReplaceSuboptimal && suboptimal && !suboptimalReplaced;
+        if (!replaceSuboptimal)
+            return Status::Ok;
+    }
     swapchainInvalid = true; // until everything below has succeeded
 
     if (retiredSwapchains.size() >= kMaxRetiredSwapchains)
@@ -1752,6 +1909,7 @@ VulkanPresenter::Impl::Status VulkanPresenter::Impl::prepareSwapchain()
     swapchainInfo = info;
     pipelines = *newPipelines;
     swapchainInvalid = false;
+    suboptimalReplaced = replaceSuboptimal;
     return Status::Ok;
 }
 
@@ -1805,12 +1963,17 @@ void VulkanPresenter::Impl::retireSwapchain()
 // semaphore. The established alternative is vkQueueWaitIdle, which is defined as waiting for a
 // fence signaled by the last submission. An empty submission after the last present is
 // equivalent to that, but can be polled and doesn't wait for any later work of the renderer.
+//
+// This is done in addition to present fences as well. A signaled one is enough to destroy the
+// semaphore, but the validation layer (1.3.275) can still be busy with its own state of that
+// present on another thread, and then reports the semaphore as in use. It does catch up when
+// waiting for a later submission. There's only one of these for each replaced swapchain.
 void VulkanPresenter::Impl::markRetiredSwapchains()
 {
-    if (device->hasPresentFences || device->lost || retiredSwapchains.empty() || retiredSwapchains.back().marked)
+    if (device->lost || retiredSwapchains.empty() || retiredSwapchains.back().marked)
         return;
     if (!submitEmpty(VK_NULL_HANDLE))
-        return; // they stay around until this has worked
+        return; // without present fences, they stay around until this has worked
 
     for (Swapchain& entry : retiredSwapchains)
     {
@@ -2542,7 +2705,7 @@ VulkanPresenter::Impl::Status VulkanPresenter::Impl::submitFrame(const BatchItem
     if (res == VK_NOT_READY || res == VK_TIMEOUT)
         return Status::Retry;
     if (res == VK_SUBOPTIMAL_KHR)
-        checkExtent = true;
+        checkExtent = swapchainSuboptimal = true;
     else if (res != VK_SUCCESS)
         return retry(res, "vkAcquireNextImageKHR");
 
@@ -2712,7 +2875,7 @@ VulkanPresenter::Impl::Status VulkanPresenter::Impl::finishPresent(VkResult res)
     switch (res)
     {
         case VK_SUBOPTIMAL_KHR:
-            checkExtent = true;
+            checkExtent = swapchainSuboptimal = true;
             [[fallthrough]];
         case VK_SUCCESS:
             failures = 0;
@@ -2785,13 +2948,13 @@ void VulkanPresenter::Device::releaseOrphans(uint64_t timeout)
     }
 }
 
-VulkanPresenter::VulkanPresenter(std::shared_ptr<Device>& device, void* hwnd) : impl(std::make_unique<Impl>())
+VulkanPresenter::VulkanPresenter(std::shared_ptr<Device>& device, const WindowInfo& window) : impl(std::make_unique<Impl>())
 {
     std::shared_ptr<Device> newDevice = device;
     if (!newDevice || newDevice->lost)
     {
         newDevice = std::make_shared<Device>();
-        if (!newDevice->createInstance())
+        if (!newDevice->createInstance(window.type))
             return;
     }
 
@@ -2799,7 +2962,7 @@ VulkanPresenter::VulkanPresenter(std::shared_ptr<Device>& device, void* hwnd) : 
 
     impl->owner = newDevice;
     impl->device = newDevice.get();
-    impl->hwnd = static_cast<HWND>(hwnd);
+    impl->window = window;
     impl->ok = impl->init();
 
     if (impl->ok)
@@ -2920,7 +3083,11 @@ struct ProbeSettings
 
     ProbeSettings()
     {
+#ifdef _WIN32
         const wchar_t* path = _wgetenv(L"MELONDS_VULKAN_PROBE");
+#else
+        const char* path = getenv("MELONDS_VULKAN_PROBE");
+#endif
         const char* list = getenv("MELONDS_VULKAN_PROBE_FRAMES");
         if (!path || !*path || !list)
             return;
@@ -3035,11 +3202,22 @@ void VulkanPresenter::Impl::saveProbes()
         return;
     probedFrames.push_back(probeFrame);
 
+    // BITMAPFILEHEADER and BITMAPINFOHEADER
 #pragma pack(push, 1)
     struct Header
     {
-        BITMAPFILEHEADER file;
-        BITMAPINFOHEADER info;
+        char type[2] = {'B', 'M'};
+        uint32_t fileSize = 0;
+        uint32_t reserved = 0;
+        uint32_t dataOffset = sizeof(Header);
+
+        uint32_t infoSize = 40;
+        int32_t width = 0, height = 0;
+        uint16_t planes = 1, bitCount = 32;
+        uint32_t compression = 0; // BI_RGB
+        uint32_t imageSize = 0;
+        int32_t horizontalResolution = 0, verticalResolution = 0;
+        uint32_t colorsUsed = 0, colorsImportant = 0;
     };
 #pragma pack(pop)
     static_assert(sizeof(Header) == 54);
@@ -3071,16 +3249,10 @@ void VulkanPresenter::Impl::saveProbes()
         path += "-w" + std::to_string(traceWindow) + "-f" + std::to_string(probeFrame) + "-" + screen + "-"
             + std::to_string(probe.width) + "x" + std::to_string(probe.height) + ".bmp";
 
-        Header header {};
-        header.file.bfType = 0x4D42; // BM
-        header.file.bfOffBits = sizeof(header);
-        header.file.bfSize = DWORD(sizeof(header) + pixels.size() * 4);
-        header.info.biSize = sizeof(header.info);
-        header.info.biWidth = LONG(probe.width);
-        header.info.biHeight = -LONG(probe.height); // from top to bottom
-        header.info.biPlanes = 1;
-        header.info.biBitCount = 32;
-        header.info.biCompression = BI_RGB;
+        Header header;
+        header.fileSize = uint32_t(sizeof(header) + pixels.size() * 4);
+        header.width = int32_t(probe.width);
+        header.height = -int32_t(probe.height); // from top to bottom
         std::ofstream file(path, std::ios::binary);
         file.write(reinterpret_cast<const char*>(&header), sizeof(header));
         file.write(reinterpret_cast<const char*>(pixels.data()), std::streamsize(pixels.size() * 4));

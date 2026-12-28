@@ -19,15 +19,165 @@
 #include "ScreenPanelVulkan.h"
 
 #include <algorithm>
+#include <cmath>
+#include <optional>
 #include <QDateTime>
+#include <QGuiApplication>
+#include <QPlatformSurfaceEvent>
 #include <QPointer>
+#include <QThread>
+#include <QWindow>
+#if !defined(_WIN32) && !defined(__APPLE__)
+#include <qpa/qplatformnativeinterface.h>
+#ifdef WAYLAND_ENABLED
+#include <wayland-client.h>
+#endif
+#endif
 
 #include "EmuInstance.h"
 #include "LatencyTrace.h"
+#include "Platform.h"
 #include "SoftwareFrame.h"
 #include "Vulkan2D.h"
+#include "duckstation/window_info.h"
 
 using namespace melonDS;
+
+namespace
+{
+
+#if defined(WAYLAND_ENABLED) && !defined(_WIN32) && !defined(__APPLE__)
+wl_display* getWaylandDisplay(QWindow* handle)
+{
+    void* display = nullptr;
+#if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
+#ifdef QT_FEATURE_wayland
+#if QT_CONFIG(wayland)
+    if (const auto* wl = qGuiApp->nativeInterface<QNativeInterface::QWaylandApplication>())
+        display = wl->display();
+#endif
+#else
+    if (const auto* wl = qGuiApp->nativeInterface<QNativeInterface::QWaylandApplication>())
+        display = wl->display();
+#endif
+#endif
+    if (!display)
+    {
+        if (QPlatformNativeInterface* pni = QGuiApplication::platformNativeInterface())
+        {
+            if (handle)
+                display = pni->nativeResourceForWindow("display", handle);
+            if (!display)
+                display = pni->nativeResourceForIntegration("wl_display");
+        }
+    }
+    return static_cast<wl_display*>(display);
+}
+#endif
+
+std::optional<WindowInfo> getVulkanWindowInfo(QWidget* widget, bool allowCreate)
+{
+    if (!widget || !qApp || QThread::currentThread() != qApp->thread())
+    {
+        Platform::Log(Platform::LogLevel::Error, "Vulkan: native window info must be queried on the GUI thread\n");
+        return std::nullopt;
+    }
+
+    WindowInfo wi;
+
+#if defined(_WIN32)
+    const WId wid = allowCreate ? widget->winId() : widget->internalWinId();
+    if (!wid)
+        return std::nullopt;
+    wi.type = WindowInfo::Type::Win32;
+    wi.window_handle = reinterpret_cast<void*>(static_cast<uintptr_t>(wid));
+#elif defined(__APPLE__)
+    (void)allowCreate;
+    return std::nullopt;
+#else
+    const QString platform_name = QGuiApplication::platformName();
+    const bool isX11 = platform_name == QStringLiteral("xcb");
+#if defined(WAYLAND_ENABLED)
+    const bool isWayland = platform_name == QStringLiteral("wayland")
+        || platform_name == QStringLiteral("wayland-egl");
+#else
+    const bool isWayland = false;
+#endif
+    if (!isX11 && !isWayland)
+    {
+        Platform::Log(Platform::LogLevel::Error, "Vulkan: unsupported Qt platform %s\n", platform_name.toStdString().c_str());
+        return std::nullopt;
+    }
+
+    if (allowCreate && !widget->windowHandle())
+        (void)widget->winId();
+
+    QWindow* handle = widget->windowHandle();
+    if (!handle)
+        return std::nullopt;
+
+    if (isX11)
+    {
+        wi.type = WindowInfo::Type::X11;
+#if QT_VERSION >= QT_VERSION_CHECK(6, 2, 0)
+#ifdef QT_FEATURE_xcb
+#if QT_CONFIG(xcb)
+        if (const auto* x11 = qGuiApp->nativeInterface<QNativeInterface::QX11Application>())
+            wi.display_connection = x11->display();
+#endif
+#endif
+#endif
+        if (!wi.display_connection)
+        {
+            if (QPlatformNativeInterface* pni = QGuiApplication::platformNativeInterface())
+                wi.display_connection = pni->nativeResourceForWindow("display", handle);
+        }
+        const WId wid = allowCreate ? widget->winId() : widget->internalWinId();
+        if (!wi.display_connection || !wid)
+            return std::nullopt;
+        wi.window_handle = reinterpret_cast<void*>(static_cast<uintptr_t>(wid));
+    }
+#if defined(WAYLAND_ENABLED)
+    else if (isWayland)
+    {
+        wi.type = WindowInfo::Type::Wayland;
+        QPlatformNativeInterface* pni = QGuiApplication::platformNativeInterface();
+        if (!pni)
+            return std::nullopt;
+        wi.display_connection = getWaylandDisplay(handle);
+        wi.window_handle = pni->nativeResourceForWindow("surface", handle);
+        if (!wi.display_connection || !wi.window_handle)
+            return std::nullopt;
+    }
+#endif
+#endif
+
+    return wi;
+}
+
+void* getWaylandTopLevelSurface(const QWidget* widget)
+{
+#if defined(WAYLAND_ENABLED) && !defined(_WIN32) && !defined(__APPLE__)
+    if (!widget || !qApp || QThread::currentThread() != qApp->thread())
+        return nullptr;
+
+    const QString platform_name = QGuiApplication::platformName();
+    if (platform_name != QStringLiteral("wayland") && platform_name != QStringLiteral("wayland-egl"))
+        return nullptr;
+
+    QWindow* topLevel = widget->window() ? widget->window()->windowHandle() : nullptr;
+    QPlatformNativeInterface* pni = QGuiApplication::platformNativeInterface();
+    if (!topLevel || !pni)
+        return nullptr;
+
+    return pni->nativeResourceForWindow("surface", topLevel);
+#else
+    (void)widget;
+    return nullptr;
+#endif
+}
+
+} // namespace
 
 ScreenPanelVulkan::ScreenPanelVulkan(MainWindow* parent) : ScreenPanel(parent)
 {
@@ -44,32 +194,281 @@ ScreenPanelVulkan::ScreenPanelVulkan(MainWindow* parent) : ScreenPanel(parent)
     connect(&expiry, &QTimer::timeout, this, &ScreenPanelVulkan::refreshScene);
 }
 
+ScreenPanelVulkan::~ScreenPanelVulkan()
+{
+    unwatchNativeWindow();
+    clearScene();
+    presenter.reset();
+}
+
 bool ScreenPanelVulkan::initialize(std::shared_ptr<VulkanPresenter::Device>& device)
 {
-    presenter = std::make_unique<VulkanPresenter>(device, reinterpret_cast<void*>(winId()));
+    const auto windowInfo = getVulkanWindowInfo(this, true);
+    if (!windowInfo.has_value())
+        return false;
+
+    windowType = windowInfo->type;
+    activeDisplayConnection = windowInfo->display_connection;
+    activeWindowHandle = windowInfo->window_handle;
+    activeParentSurface = getWaylandTopLevelSurface(this);
+    watchNativeWindow();
+
+    presenter = std::make_unique<VulkanPresenter>(device, *windowInfo);
     presenter->setTraceWindow(mainWindow->getWindowID());
     deviceId = device.get();
-    return presenter->valid();
+    if (!presenter->valid())
+    {
+        presenter.reset();
+        deviceId = nullptr;
+        return false;
+    }
+    return true;
+}
+
+#if defined(WAYLAND_ENABLED) && !defined(_WIN32) && !defined(__APPLE__)
+void ScreenPanelVulkan::suspendWaylandSurface()
+{
+    unwatchNativeWindow();
+    clearScene();
+    presenter.reset();
+    deviceId = nullptr;
+    activeDisplayConnection = nullptr;
+    activeWindowHandle = nullptr;
+    activeParentSurface = nullptr;
+    recreatePending = false;
+    parentCommitRequested = false;
+    hide();
+    destroy();
+}
+#endif
+
+void ScreenPanelVulkan::clearScene()
+{
+    QMutexLocker lock(&sceneMutex);
+    scene.reset();
+}
+
+bool ScreenPanelVulkan::hasSurfaceChanged()
+{
+    if (!presenter)
+        return false;
+
+    const auto current = getVulkanWindowInfo(this, false);
+    if (!current.has_value()
+        || current->type != windowType
+        || current->display_connection != activeDisplayConnection
+        || current->window_handle != activeWindowHandle)
+        return true;
+
+#if defined(WAYLAND_ENABLED) && !defined(_WIN32) && !defined(__APPLE__)
+    if (windowType == WindowInfo::Type::Wayland && getWaylandTopLevelSurface(this) != activeParentSurface)
+        return true;
+#endif
+    return false;
+}
+
+void ScreenPanelVulkan::watchNativeWindow()
+{
+    QWindow* handle = windowHandle();
+    if (watchedWindow != handle)
+    {
+        if (watchedWindow)
+            watchedWindow->removeEventFilter(this);
+        if (screenChangedConnection)
+            disconnect(screenChangedConnection);
+
+        watchedWindow = handle;
+        if (watchedWindow)
+        {
+            watchedWindow->installEventFilter(this);
+            screenChangedConnection = connect(watchedWindow, &QWindow::screenChanged, this, [this](QScreen*)
+            {
+                setupScreenLayout();
+            });
+        }
+    }
+
+    QWindow* topLevel = window() ? window()->windowHandle() : nullptr;
+    if (topLevel == handle)
+        topLevel = nullptr;
+    if (watchedTopLevelWindow != topLevel)
+    {
+        if (watchedTopLevelWindow)
+            watchedTopLevelWindow->removeEventFilter(this);
+        watchedTopLevelWindow = topLevel;
+        if (watchedTopLevelWindow)
+            watchedTopLevelWindow->installEventFilter(this);
+    }
+}
+
+void ScreenPanelVulkan::unwatchNativeWindow()
+{
+    if (watchedWindow)
+        watchedWindow->removeEventFilter(this);
+    if (watchedTopLevelWindow)
+        watchedTopLevelWindow->removeEventFilter(this);
+    watchedWindow = nullptr;
+    watchedTopLevelWindow = nullptr;
+    if (screenChangedConnection)
+        disconnect(screenChangedConnection);
+}
+
+void ScreenPanelVulkan::handleSurfaceActivity()
+{
+    if (!presenter)
+        return;
+
+    watchNativeWindow();
+    if (hasSurfaceChanged())
+    {
+        clearScene();
+        bool ready = isVisible() && window() && window()->isVisible();
+#if defined(WAYLAND_ENABLED) && !defined(_WIN32) && !defined(__APPLE__)
+        if (windowType == WindowInfo::Type::Wayland)
+            ready = ready && getWaylandTopLevelSurface(this) != nullptr;
+        else
+#endif
+            ready = ready && getVulkanWindowInfo(this, false).has_value();
+        if (ready)
+            scheduleRecreatePanel();
+        return;
+    }
+
+#if defined(WAYLAND_ENABLED) && !defined(_WIN32) && !defined(__APPLE__)
+    if (windowType == WindowInfo::Type::Wayland)
+    {
+        QWindow* topLevel = window() ? window()->windowHandle() : nullptr;
+        if (!watchedWindow || !watchedWindow->isExposed() || !topLevel || !topLevel->isExposed())
+        {
+            clearScene();
+            return;
+        }
+    }
+#endif
+    setupScreenLayout();
+}
+
+#if defined(WAYLAND_ENABLED) && !defined(_WIN32) && !defined(__APPLE__)
+void ScreenPanelVulkan::commitWaylandParentSurface()
+{
+    if (!qApp || QThread::currentThread() != qApp->thread())
+        return;
+    if (!presenter || windowType != WindowInfo::Type::Wayland || failed.load(std::memory_order_acquire))
+        return;
+    if (!mainWindow || !mainWindow->isVisible() || !isVisible())
+        return;
+    if (hasSurfaceChanged())
+        return;
+
+    QWindow* parentWindow = mainWindow->windowHandle();
+    QWindow* childWindow = windowHandle();
+    if (!parentWindow || !parentWindow->isExposed() || !childWindow || !childWindow->isExposed())
+        return;
+
+    QPlatformNativeInterface* pni = QGuiApplication::platformNativeInterface();
+    if (!pni)
+        return;
+
+    auto* parentSurface = static_cast<wl_surface*>(pni->nativeResourceForWindow("surface", parentWindow));
+    if (!parentSurface || parentSurface != activeParentSurface)
+        return;
+
+    wl_display* display = getWaylandDisplay(parentWindow);
+    if (!display || display != activeDisplayConnection)
+        return;
+
+    wl_surface_commit(parentSurface);
+    wl_display_flush(display);
+}
+#endif
+
+void ScreenPanelVulkan::scheduleRecreatePanel()
+{
+    if (recreatePending || failed.load(std::memory_order_acquire) || !mainWindow)
+        return;
+
+    recreatePending = true;
+    QMetaObject::invokeMethod(mainWindow, [panel = QPointer<ScreenPanelVulkan>(this)]
+    {
+        if (!panel)
+            return;
+        panel->recreatePending = false;
+        if (!panel->failed.load(std::memory_order_acquire) && panel->hasSurfaceChanged())
+            panel->mainWindow->recreateVulkanPanel();
+    }, Qt::QueuedConnection);
 }
 
 bool ScreenPanelVulkan::event(QEvent* event)
 {
     const bool handled = ScreenPanel::event(event);
-    if (event->type() == QEvent::ScreenChangeInternal
+    switch (event->type())
+    {
+    case QEvent::ScreenChangeInternal:
 #if QT_VERSION >= QT_VERSION_CHECK(6, 6, 0)
-        || event->type() == QEvent::DevicePixelRatioChange
+    case QEvent::DevicePixelRatioChange:
 #endif
-        )
         setupScreenLayout();
+        break;
+
+    case QEvent::WinIdChange:
+    case QEvent::Show:
+        handleSurfaceActivity();
+        break;
+
+    case QEvent::Hide:
+#if defined(WAYLAND_ENABLED) && !defined(_WIN32) && !defined(__APPLE__)
+        if (windowType == WindowInfo::Type::Wayland)
+            clearScene();
+#endif
+        break;
+
+    default:
+        break;
+    }
     return handled;
+}
+
+bool ScreenPanelVulkan::eventFilter(QObject* watched, QEvent* event)
+{
+    if (watched == watchedWindow)
+    {
+        switch (event->type())
+        {
+        case QEvent::PlatformSurface:
+            if (static_cast<QPlatformSurfaceEvent*>(event)->surfaceEventType()
+                == QPlatformSurfaceEvent::SurfaceAboutToBeDestroyed)
+                clearScene();
+            else
+                handleSurfaceActivity();
+            break;
+
+        case QEvent::Expose:
+            handleSurfaceActivity();
+            break;
+
+        case QEvent::Resize:
+#if QT_VERSION >= QT_VERSION_CHECK(6, 6, 0)
+        case QEvent::DevicePixelRatioChange:
+#endif
+            setupScreenLayout();
+            break;
+
+        default:
+            break;
+        }
+    }
+    else if (watched == watchedTopLevelWindow && event->type() == QEvent::Expose)
+    {
+        handleSurfaceActivity();
+    }
+    return ScreenPanel::eventFilter(watched, event);
 }
 
 void ScreenPanelVulkan::setupScreenLayout()
 {
-    if (width() <= 0 || height() <= 0)
+    if (!presenter || width() <= 0 || height() <= 0)
     {
-        QMutexLocker lock(&sceneMutex);
-        scene.reset();
+        clearScene();
         return;
     }
 
@@ -85,15 +484,62 @@ void ScreenPanelVulkan::osdRenderItem(OSDItem* item)
 
 void ScreenPanelVulkan::refreshScene()
 {
-    if (width() <= 0 || height() <= 0) return;
+    if (!presenter || width() <= 0 || height() <= 0 || hasSurfaceChanged())
+    {
+        clearScene();
+        return;
+    }
+
+    qreal ratio = devicePixelRatioF();
+    uint32_t pixelWidth = 0;
+    uint32_t pixelHeight = 0;
+
+#if defined(WAYLAND_ENABLED) && !defined(_WIN32) && !defined(__APPLE__)
+    if (windowType == WindowInfo::Type::Wayland)
+    {
+        QWindow* handle = windowHandle();
+        QWindow* topLevel = window() ? window()->windowHandle() : nullptr;
+        if (!handle || !handle->isExposed() || !topLevel || !topLevel->isExposed())
+        {
+            clearScene();
+            return;
+        }
+
+        // Wayland surfaces must be configured before any buffer is committed,
+        // and buffer pixel dimensions must be an exact multiple of wl_surface buffer scale.
+        ratio = handle->devicePixelRatio();
+        const QSize logicalSize = handle->size();
+        if (ratio <= 0.0 || logicalSize.width() <= 0 || logicalSize.height() <= 0)
+        {
+            clearScene();
+            return;
+        }
+
+        const int intScale = qRound(ratio);
+        if (intScale >= 1 && std::abs(ratio - static_cast<qreal>(intScale)) < 1e-4)
+        {
+            pixelWidth = static_cast<uint32_t>(logicalSize.width()) * static_cast<uint32_t>(intScale);
+            pixelHeight = static_cast<uint32_t>(logicalSize.height()) * static_cast<uint32_t>(intScale);
+        }
+        else
+        {
+            pixelWidth = static_cast<uint32_t>(std::max(1, qRound(logicalSize.width() * ratio)));
+            pixelHeight = static_cast<uint32_t>(std::max(1, qRound(logicalSize.height() * ratio)));
+        }
+    }
+    else
+#endif
+    {
+        pixelWidth = static_cast<uint32_t>(std::max(1, qRound(width() * ratio)));
+        pixelHeight = static_cast<uint32_t>(std::max(1, qRound(height() * ratio)));
+    }
 
     // Touch uses the same logical matrices. Scale all six coefficients,
     // including translation, for the swapchain's physical pixel coordinates.
     auto next = std::make_shared<Scene>();
-    const qreal ratio = devicePixelRatioF();
     next->revision = ++sceneRevision;
-    next->width = qRound(width() * ratio);
-    next->height = qRound(height() * ratio);
+    next->width = pixelWidth;
+    next->height = pixelHeight;
     next->ratio = static_cast<float>(ratio);
     for (int i = 0; i < numScreens; i++)
     {
@@ -134,7 +580,7 @@ void ScreenPanelVulkan::drawScreen()
 
 bool ScreenPanelVulkan::prepareFrame()
 {
-    if (failed) return false;
+    if (failed.load(std::memory_order_acquire) || !presenter) return false;
     const auto result = presenter->prepareFrame();
     if (result == VulkanPresenter::Result::Failed)
         requestFallback();
@@ -152,7 +598,7 @@ bool ScreenPanelVulkan::getContentVersions(DuplicateFramePolicy::Frame& frame)
     frame.sceneFollows = content.SceneFollows;
 
     VulkanFrameSource source;
-    if (GetVulkanFrameSource(gpu.GetRenderer(), source) && presenter->accepts(source))
+    if (presenter && GetVulkanFrameSource(gpu.GetRenderer(), source) && presenter->accepts(source))
         return GetVulkanContentVersions(gpu.GetRenderer(), frame.screens);
 
     SoftwareFrame pixels;
@@ -176,7 +622,7 @@ bool ScreenPanelVulkan::skipDuplicateFrame()
         for (const auto& screen : scene->screens)
             frame.visible |= 1u << screen.plane;
     }
-    if (failed || !emuInstance->emuIsActive() || !getContentVersions(frame))
+    if (failed.load(std::memory_order_acquire) || !presenter || !emuInstance->emuIsActive() || !getContentVersions(frame))
         return false;
     frame.force = presenter->needsPresent();
 
@@ -196,7 +642,7 @@ bool ScreenPanelVulkan::skipDuplicateFrame()
 
 bool ScreenPanelVulkan::buildLayers(VulkanPresenter::BatchItem& item)
 {
-    if (failed) return false;
+    if (failed.load(std::memory_order_acquire) || !presenter) return false;
 
     {
         QMutexLocker lock(&sceneMutex);
@@ -304,9 +750,14 @@ void ScreenPanelVulkan::presentWindows(ScreenPanelVulkan** panels, size_t count)
 {
     // During device-loss recovery an old panel may still be waiting for
     // fallback. Never put images from two devices in the same queue call.
-    for (size_t i = 1; i < count; i++)
+    const VulkanPresenter::Device* sharedDevice = nullptr;
+    for (size_t i = 0; i < count; i++)
     {
-        if (panels[i]->deviceId != panels[0]->deviceId)
+        const auto* id = panels[i]->deviceId;
+        if (!id) continue;
+        if (!sharedDevice)
+            sharedDevice = id;
+        else if (id != sharedDevice)
         {
             for (size_t j = 0; j < count; j++) panels[j]->drawScreen();
             return;
@@ -369,12 +820,26 @@ void ScreenPanelVulkan::finishPresent(VulkanPresenter::Result result)
     }
     if (result == VulkanPresenter::Result::Failed)
         requestFallback();
+#if defined(WAYLAND_ENABLED) && !defined(_WIN32) && !defined(__APPLE__)
+    else if (result == VulkanPresenter::Result::Presented && !parentCommitRequested
+             && windowType == WindowInfo::Type::Wayland)
+    {
+        parentCommitRequested = true;
+        // On Wayland, a newly attached subsurface may remain unmapped until its
+        // parent surface commits once after the child has a buffer. In fullscreen,
+        // Qt can clip QWidget::update(), so commit the exposed parent directly.
+        QMetaObject::invokeMethod(mainWindow, [panel = QPointer<ScreenPanelVulkan>(this)]
+        {
+            if (panel)
+                panel->commitWaylandParentSurface();
+        }, Qt::QueuedConnection);
+    }
+#endif
 }
 
 void ScreenPanelVulkan::requestFallback()
 {
-    if (failed) return;
-    failed = true;
+    if (failed.exchange(true, std::memory_order_acq_rel)) return;
     // Replacing or closing this panel cancels its fallback request.
     QMetaObject::invokeMethod(mainWindow, [panel = QPointer<ScreenPanelVulkan>(this)]
     {

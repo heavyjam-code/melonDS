@@ -10,8 +10,7 @@ string(LENGTH "${SPIRV}" SPIRV_LENGTH)
 math(EXPR SPIRV_REMAINDER "${SPIRV_LENGTH} % 8")
 string(SUBSTRING "${SPIRV}" 0 8 SPIRV_MAGIC)
 
-# SPIR-V is a stream of 32-bit words. Both compilers write it in host byte order,
-# which is little endian for all supported Windows targets.
+# SPIR-V is a stream of 32-bit words. The shader compiler writes them in host byte order.
 if (NOT SPIRV_REMAINDER EQUAL 0 OR NOT SPIRV_MAGIC STREQUAL "03022307")
     message(FATAL_ERROR "${INPUT} is not a little endian SPIR-V module")
 endif()

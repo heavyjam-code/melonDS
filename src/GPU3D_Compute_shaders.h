@@ -1487,7 +1487,14 @@ void main()
                     texcolor = uvec4(texture(Capture256Texture, vec3(uvf, polygon.TextureLayer)) * vec4(63,63,63,31));
             }
             else
+            {
+#ifdef VULKAN
+                // The DS floors signed 12.4 coordinates before wrapping.
+                // Sample the texel center to avoid ties with mirrored repeat.
+                uvf = (vec2(ivec2(u, v) >> 4) + 0.5) * InvTextureSize;
+#endif
                 texcolor = texture(CurrentTexture, vec3(uvf, polygon.TextureLayer));
+            }
 
 #ifdef Decal
             if (texcolor.a == 31)

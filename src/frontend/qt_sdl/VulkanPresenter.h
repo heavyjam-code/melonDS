@@ -26,9 +26,12 @@
 // See VulkanDeviceView.h
 struct VulkanFrameSource;
 
+// See duckstation/window_info.h
+struct WindowInfo;
+
 // Draws images into one native window using Vulkan.
 //
-// This header deliberately exposes no Vulkan or Win32 types.
+// This header deliberately exposes no types of Vulkan or the window system.
 //
 // Threading: calls are not synchronized internally. All presenters sharing a
 // Device also share its queue, so calls on any of them must be serialized by the
@@ -38,6 +41,12 @@ struct VulkanFrameSource;
 // Lifetime: the window must outlive the presenter. The constructor and destructor
 // may send messages to the thread owning the window, so that thread must either be
 // the caller or keep pumping messages.
+//
+// The same goes for the display connection on X11 and Wayland, which also has to outlive the
+// Device. It's used by all of the functions below, on whichever thread they are called. With
+// Wayland, the window is the wl_surface. Toolkits can replace that one when hiding and showing
+// a window, which needs a new presenter. Nothing may be presented before the surface was
+// configured, and the size has to be a multiple of its buffer scale.
 class VulkanPresenter
 {
 public:
@@ -104,10 +113,16 @@ public:
         Result result;
     };
 
-    // hwnd: native window handle (HWND).
     // device: if null, a new device is created and stored here on success. If the
     // device it holds was lost, it is replaced. Otherwise it is shared.
-    explicit VulkanPresenter(std::shared_ptr<Device>& device, void* hwnd);
+    // window: only needed during the call. Uses the type and these handles:
+    //   Win32    window_handle is the HWND
+    //   X11      display_connection is the Xlib Display*, window_handle the XID of the window
+    //   Wayland  display_connection is the wl_display*, window_handle the wl_surface*. Only
+    //            supported if WAYLAND_ENABLED is defined.
+    // Any other type leaves the presenter invalid. So does sharing a device which was created
+    // for another type.
+    VulkanPresenter(std::shared_ptr<Device>& device, const WindowInfo& window);
     ~VulkanPresenter();
 
     VulkanPresenter(const VulkanPresenter&) = delete;
