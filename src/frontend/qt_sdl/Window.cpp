@@ -592,12 +592,15 @@ MainWindow::MainWindow(int id, EmuInstance* inst, bool startFullscreen, QWidget*
             actShowMenuBar->setCheckable(true);
             actShowMenuBar->setShortcut(QKeySequence(Qt::Key_F10));
             actShowMenuBar->setAutoRepeat(false);
-            addAction(actShowMenuBar);
             connect(actShowMenuBar, &QAction::triggered, this, [this](bool visible)
             {
                 setMenuBarVisible(visible);
-                windowCfg.SetBool("MenuBarVisible", visible);
-                Config::Save();
+                windowedMenuBarVisible = visible;
+                if (!isPrimaryWindow())
+                {
+                    windowCfg.SetBool("MenuBarVisible", visible);
+                    Config::Save();
+                }
             });
         }
         {
@@ -661,7 +664,15 @@ MainWindow::MainWindow(int id, EmuInstance* inst, bool startFullscreen, QWidget*
 
         setMenuBar(menubar);
         nativeMenuBar = menubar->isNativeMenuBar();
-        setMenuBarVisible(!startFullscreen && windowCfg.GetBool("MenuBarVisible"));
+        // Keep menu shortcuts available even when the menu bar is hidden.
+        for (auto* action : menubar->findChildren<QAction*>())
+            if (!action->shortcut().isEmpty())
+                addAction(action);
+
+        // F10 changes are temporary for the main window. Other windows remember their setting.
+        if (!isPrimaryWindow())
+            windowedMenuBarVisible = windowCfg.GetBool("MenuBarVisible");
+        setMenuBarVisible(!startFullscreen && windowedMenuBarVisible);
 
         if (localCfg.GetString("Firmware.Username") == "Arisotura")
             actMPNewInstance->setText("Fart");
@@ -2394,8 +2405,7 @@ void MainWindow::setMenuBarVisible(bool visible)
     auto* menubar = menuBar();
     if (nativeMenuBar)
         menubar->setNativeMenuBar(visible);
-    // Keep the menu bar in the window so its action shortcuts still work.
-    menubar->setMaximumHeight(visible ? QWIDGETSIZE_MAX : 0);
+    menubar->setVisible(visible);
     actShowMenuBar->setChecked(visible);
 }
 
@@ -2412,7 +2422,7 @@ void MainWindow::toggleFullscreen()
             showMaximized();
         else
             showNormal();
-        setMenuBarVisible(windowCfg.GetBool("MenuBarVisible"));
+        setMenuBarVisible(windowedMenuBarVisible);
     }
 }
 

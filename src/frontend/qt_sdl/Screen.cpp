@@ -86,13 +86,13 @@ ScreenPanel::ScreenPanel(QWidget* parent) : QWidget(parent)
 
     splashLogo = QPixmap(":/melon-logo");
 
-    strncpy(splashText[0].text, "File->Open ROM...", 256);
+    strncpy(splashText[0].text, "Press F10 for the menu", 256);
     splashText[0].id = 0x80000000;
     splashText[0].color = 0;
     splashText[0].rendered = false;
     splashText[0].rainbowstart = -1;
 
-    strncpy(splashText[1].text, "to get started", 256);
+    strncpy(splashText[1].text, "or drop a ROM here", 256);
     splashText[1].id = 0x80000001;
     splashText[1].color = 0;
     splashText[1].rendered = false;

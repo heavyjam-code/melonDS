@@ -253,6 +253,7 @@ private:
     int screenSizing;
     bool borderlessMaximized;
     bool nativeMenuBar = false;
+    bool windowedMenuBarVisible = false;
     QAction* actShowMenuBar = nullptr;
 
 public:
